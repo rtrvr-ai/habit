@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "rtrvr-habit"
 version = "0.1.0"
-description = "Train agents on production traces: compile logs and human rescues into zero-judge RL sandboxes and cut token costs 20x."
+description = "Train AI agents on production traces: turn logs and human-in-the-loop steering into offline OpenEnv sandboxes and cut run costs 20x."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }

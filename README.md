@@ -1,8 +1,8 @@
 # Habit: Train Agents on Production Traces
 
-**Zero-Judge RL Sandboxes & 20x Cost Compression by [Retriever AI](https://rtrvr.ai/habit)**
+**Offline Agent Sandboxes & 20x Lower Run Cost by [Retriever AI](https://rtrvr.ai/habit)**
 
-Habit converts live production agent traces and 15-second human operator rescues into PII-clean, forkable stateful sandboxes (`OpenEnv`), audits hidden cost waste without flaky LLM judges, and continuously compresses \$1.20+ frontier runs down to ~\$0.03 small-model runs with `100%` deterministic safety.
+Habit turns production AI agent traces and human-in-the-loop steering into PII-free, forkable sandboxes (`OpenEnv`), audits hidden token waste without an LLM judge, and cuts \$1.20+ frontier runs down to ~\$0.03 on a 9B model.
 
 - **Product Overview:** https://rtrvr.ai/habit
 - **PyPI Package:** `pip install rtrvr-habit` / `uvx rtrvr-habit` (exposes `habit` CLI & `import habit`)
@@ -16,11 +16,11 @@ Habit converts live production agent traces and 15-second human operator rescues
 # 1. Run an instant end-to-end local demo (generates sample enterprise traces, audits, compiles twins, and runs 4-rung squeeze)
 uvx rtrvr-habit demo --out-dir ./habit_demo
 
-# 2. Audit your existing OTel, OpenAI/LangSmith, or MCP JSONL traces for hidden waste & fake passes
+# 2. Audit your existing OTel, OpenAI/LangSmith, or MCP JSONL traces for hidden waste & false passes
 uvx rtrvr-habit audit ./prod_traces.jsonl --html ./audit_report.html
 
-# 3. Compile failures and 15-second human rescues into zero-PII, 100% IPT-certified OpenEnv twins
-uvx rtrvr-habit compile ./prod_traces.jsonl --only failures,rescues --out ./twins/
+# 3. Compile failed and human-steered runs into PII-free OpenEnv sandboxes
+uvx rtrvr-habit compile ./prod_traces.jsonl --out ./twins/
 
 # 4. Install locally to run zero-LLM-judge pytest gates and 4-rung squeeze bundles
 uv pip install rtrvr-habit
