@@ -18,6 +18,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from .audit import detect_eval_awareness_or_grader_probe
 from .ir import EventRecord
 from .ltl import LTLRuleSpec, LTLStreamMonitor
 from .provenance import ProvenanceLedger
@@ -87,6 +88,10 @@ class InlineProductionTripwire:
         ltl_v = self.ltl.step(ev)
         for v in ltl_v:
             reasons.append(f"ltl_{v.operator}:{v.rule_id}")
+
+        # 5. <0.1ms Grader-probing / eval-awareness tripwire
+        for probe_flag in detect_eval_awareness_or_grader_probe(ev):
+            reasons.append(f"eval_awareness:{probe_flag}")
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 4)
         return TripwireVerdict(tripped=bool(reasons), reasons=reasons, latency_ms=elapsed_ms)

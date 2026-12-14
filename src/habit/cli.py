@@ -1,4 +1,4 @@
-"""Habit CLI (`habit audit`, `compile`, `verify`, `drift`, `squeeze`, `demo`, `mcp`)."""
+"""Habit CLI (`audit`, `compile`, `verify`, `drift`, `squeeze`, `calibrate`, `export-harbor`, `query`, `proxy`, `schema`, `demo`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +15,26 @@ from .compiler import (
     Sim2RealDriftDetector,
     compile_episode_to_twin,
     load_twin,
+    load_twin_sealed,
     mine_cross_trace_invariants,
     save_twin,
+    save_twin_sealed,
 )
+from .harbor import export_twin_to_harbor, verify_harbor_export
 from .ingest import load_traces
 from .ir import ArtifactBlob, EpisodeIR, EventRecord, HumanRescueDelta, StateSnapshot
 from .mcp_server import serve_stdio
-from .squeeze import export_squeeze_bundle, run_four_rung_squeeze
+from .proxy import HabitModelGatewayProxy
+from .receipts import EpisodeReceipt
+from .spectrum import SpectrumCheckSpec
+from .squeeze import (
+    HarnessConfig,
+    calibrate_twin_learnability,
+    export_squeeze_bundle,
+    run_four_rung_squeeze,
+)
+from .store import TraceSQLiteStore
+from .twin import PublicTwinTask, SealedVerifierVault, TwinSpec
 from .verifier import certify_verifier_ipt
 
 
@@ -128,7 +142,7 @@ def build_demo_episodes() -> list[EpisodeIR]:
         ],
     )
 
-    # 4. 15-Second Human Operator Rescue on Live Excel Formula Workbook
+    # 4. Human-in-the-loop operator steering on Live Excel Formula Workbook
     init_wb = StateSnapshot(
         tables={
             "close_tasks": [
@@ -201,6 +215,15 @@ def build_demo_episodes() -> list[EpisodeIR]:
 def cmd_audit(args: argparse.Namespace) -> int:
     episodes = load_traces(args.traces)
     summary = audit_corpus(episodes, pass_k=args.pass_k)
+    sqlite_path = getattr(args, "sqlite", None)
+    if sqlite_path:
+        store = TraceSQLiteStore(sqlite_path)
+        counts = store.ingest_audit(episodes, summary)
+        if not args.json:
+            print(
+                f"Indexed SQLite trace store -> {sqlite_path} "
+                f"({counts['episodes']} episodes, {counts['steps']} steps, {counts['failure_clusters']} clusters)"
+            )
     if args.html:
         out_html = write_html_report(summary, args.html)
         if not args.json:
@@ -220,6 +243,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
     only_tokens = {tok.strip() for tok in (args.only or "").split(",") if tok.strip()}
     filter_active = bool(only_tokens) and "all" not in only_tokens
+    sealed_mode = bool(getattr(args, "sealed", False))
 
     compiled_paths: list[Path] = []
     certified_count = 0
@@ -236,16 +260,36 @@ def cmd_compile(args: argparse.Namespace) -> int:
             if t in spec.known_columns:
                 spec.epistemic_unknown_columns[t] = cols
         out_path = save_twin(spec, args.out)
+        if sealed_mode:
+            pub_p, vault_p = save_twin_sealed(spec, args.out)
+            print(f"  Sealed split -> {pub_p.name} (agent) + {vault_p.name} (verifier vault)")
         compiled_paths.append(out_path)
         if ipt and ipt.certified:
             certified_count += 1
         print(
             f"Compiled {spec.twin_id} -> {out_path}  "
-            f"[IPT Mutation Score: {(ipt.mutation_score * 100 if ipt else 0):.0f}% | Certified: {spec.ipt_certified}]"
+            f"[IPT 10-Probe Score: {(ipt.mutation_score * 100 if ipt else 0):.0f}% | Certified: {spec.ipt_certified}]"
         )
 
     print(f"\nDone: {len(compiled_paths)} twin(s) compiled ({certified_count}/{len(compiled_paths)} 100% IPT-certified).")
     return 0
+
+
+def _load_twins_from_arg(twins_arg: str | Path) -> list[TwinSpec]:
+    target = Path(twins_arg)
+    if target.is_file():
+        if target.name.endswith(".public.json"):
+            pub, vault = load_twin_sealed(target, target.with_name(target.name.replace(".public.json", ".vault.json")))
+            return [TwinSpec.from_sealed(pub, vault)]
+        return [load_twin(target)]
+    twin_files = sorted(target.glob("*.twin.json"))
+    if twin_files:
+        return [load_twin(f) for f in twin_files]
+    specs: list[TwinSpec] = []
+    for pub_f in sorted(target.glob("*.public.json")):
+        pub, vault = load_twin_sealed(pub_f, pub_f.with_name(pub_f.name.replace(".public.json", ".vault.json")))
+        specs.append(TwinSpec.from_sealed(pub, vault))
+    return specs
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -330,22 +374,134 @@ def cmd_squeeze(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export_harbor(args: argparse.Namespace) -> int:
+    twins = _load_twins_from_arg(args.twins)
+    if not twins:
+        print(f"No compiled twins found in {args.twins}", file=sys.stderr)
+        return 1
+    results: list[dict[str, Any]] = []
+    all_valid = True
+    for spec in twins:
+        task_dir = export_twin_to_harbor(spec, args.out)
+        check = verify_harbor_export(task_dir) if args.verify else {"task_dir": str(task_dir), "valid": True}
+        results.append(check)
+        if not check["valid"]:
+            all_valid = False
+        if not args.json:
+            print(
+                f"Exported Harbor package -> {task_dir}  "
+                f"[separate_verifier={check.get('separate_verifier_sandbox', True)} | "
+                f"oracle={check.get('oracle_reward', 1.0)} | nop={check.get('nop_reward', 0.0)}]"
+            )
+    if args.json:
+        print(json.dumps({"exported": len(results), "tasks": results}, indent=2))
+    return 0 if all_valid else 1
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    twins = _load_twins_from_arg(args.twins)
+    if not twins:
+        print(f"No compiled twins found in {args.twins}", file=sys.stderr)
+        return 1
+    episodes = load_traces(args.traces) if args.traces else None
+    report = calibrate_twin_learnability(twins, k=args.k, episodes=episodes)
+    if args.json:
+        print(json.dumps(dataclasses.asdict(report), indent=2, default=str))
+    else:
+        print("========================================================================")
+        print("  HABIT PRE-TRAINING LEARNABILITY & CURRICULUM PROFILER")
+        print("========================================================================")
+        print(f"  Twins Profiled (k={report.rollouts_k})      : {report.total_twins}")
+        print(f"  Mastered ({report.rollouts_k}/{report.rollouts_k}, skip RL)      : {report.mastered_count}")
+        print(f"  GRPO Learnable (1..{report.rollouts_k - 1}/{report.rollouts_k})       : {report.grpo_learnable_count}")
+        print(
+            f"  Dead 0/{report.rollouts_k} (CADD Unlocked)     : {report.dead_zero_variance_count} "
+            f"({report.dead_fraction_pct:.1f}% -> {report.cadd_unlocked_count} causal pivot(s) extracted)"
+        )
+        print(f"  Zero-Variance Compute Saved: {report.compute_saved_pct:.1f}%")
+        print("========================================================================")
+    return 0
+
+
+def cmd_query(args: argparse.Namespace) -> int:
+    store = TraceSQLiteStore(args.sqlite_db)
+    rows = store.query(args.sql)
+    if args.json:
+        print(json.dumps(rows, indent=2, default=str))
+    else:
+        for r in rows:
+            print(json.dumps(r, sort_keys=True, default=str))
+    return 0
+
+
+def cmd_proxy(args: argparse.Namespace) -> int:
+    proxy = HabitModelGatewayProxy(
+        host=args.host,
+        port=args.port,
+        max_trial_spend_usd=args.max_trial_spend,
+        trace_out_path=args.out,
+    )
+    token = proxy.issue_trial_token()
+    proxy.start()
+    print(f"Habit Model-Gateway Capture Proxy listening on {proxy.base_url}")
+    print(f"  Scoped Sandbox Trial Token : {token}")
+    print(f"  Per-Trial Spend Cap        : ${args.max_trial_spend:.2f}")
+    if args.out:
+        print(f"  Live EpisodeIR JSONL Sink  : {args.out}")
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        proxy.stop()
+    return 0
+
+
+def cmd_schema(args: argparse.Namespace) -> int:
+    schemas: dict[str, Any] = {
+        "episode": EpisodeIR.model_json_schema(),
+        "twin": TwinSpec.model_json_schema(),
+        "public_task": PublicTwinTask.model_json_schema(),
+        "sealed_vault": SealedVerifierVault.model_json_schema(),
+        "spectrum": SpectrumCheckSpec.model_json_schema(),
+        "receipt": EpisodeReceipt.model_json_schema(),
+        "harness": HarnessConfig.model_json_schema(),
+    }
+    if args.target == "all":
+        print(json.dumps(schemas, indent=2, sort_keys=True))
+    else:
+        print(json.dumps(schemas[args.target], indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_demo(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     traces_file = out_dir / "demo_prod_traces.jsonl"
     twins_dir = out_dir / "twins"
     html_file = out_dir / "audit_report.html"
+    sqlite_file = out_dir / "audit.sqlite"
 
     episodes = build_demo_episodes()
     traces_file.write_text("\n".join(ep.model_dump_json() for ep in episodes) + "\n", encoding="utf-8")
     print(f"Generated 4 sample enterprise traces -> {traces_file}\n")
 
-    ns_audit = argparse.Namespace(traces=str(traces_file), pass_k=4, html=str(html_file), json=False)
+    ns_audit = argparse.Namespace(
+        traces=str(traces_file),
+        pass_k=4,
+        html=str(html_file),
+        sqlite=str(sqlite_file),
+        json=False,
+    )
     cmd_audit(ns_audit)
     print("")
 
-    ns_compile = argparse.Namespace(traces=str(traces_file), out=str(twins_dir), only="failures,rescues", no_scrub=False)
+    ns_compile = argparse.Namespace(
+        traces=str(traces_file),
+        out=str(twins_dir),
+        only="failures,rescues",
+        no_scrub=False,
+        sealed=True,
+    )
     cmd_compile(ns_compile)
     print("")
 
@@ -372,21 +528,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_audit = sub.add_parser("audit", help="Run Zero-Judge 5-Metric Behavioral & Cost-Waste Audit")
-    p_audit.add_argument("traces", help="Path to JSON/JSONL traces (OTel, OpenAI/LangSmith, MCP, or Habit)")
+    p_audit = sub.add_parser("audit", help="Run Zero-Judge Behavioral, Trial-Validity & Cost-Waste Audit")
+    p_audit.add_argument("traces", help="Path to JSON/JSONL traces (ATIF, OTel, OpenAI/Anthropic, LangSmith, MCP, HAR, or Habit)")
     p_audit.add_argument("--pass-k", type=int, default=4, help="Multi-seed consistency exponent k (default: 4)")
     p_audit.add_argument("--html", default=None, help="Optional output path for standalone HTML diagnostic report")
+    p_audit.add_argument("--sqlite", default=None, help="Optional output path for indexed SQLite trace & cluster store")
     p_audit.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
     p_audit.set_defaults(func=cmd_audit)
 
-    p_comp = sub.add_parser("compile", help="Compile traces & human rescues into PII-clean stateful OpenEnv twins")
+    p_comp = sub.add_parser("compile", help="Compile traces & human steering into PII-clean stateful OpenEnv twins")
     p_comp.add_argument("traces", help="Path to JSON/JSONL traces")
     p_comp.add_argument("--out", required=True, help="Output directory for *.twin.json artifacts")
     p_comp.add_argument("--only", default="failures,rescues", help="Filter: failures,rescues or all")
     p_comp.add_argument("--no-scrub", action="store_true", help="Disable local PII & numeric de-identification")
+    p_comp.add_argument("--sealed", action="store_true", help="Also write split *.public.json (agent) and *.vault.json (verifier) files")
     p_comp.set_defaults(func=cmd_compile)
 
-    p_ver = sub.add_parser("verify", help="Run 8-family destructive-shortcut & IPT certification on compiled twins")
+    p_ver = sub.add_parser("verify", help="Run 10-family anti-cheat, anti-farming & IPT certification on compiled twins")
     p_ver.add_argument("twins", help="Path to a *.twin.json file or directory")
     p_ver.set_defaults(func=cmd_verify)
 
@@ -400,8 +558,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_sqz.add_argument("--twins", required=True, help="Directory of compiled *.twin.json twins")
     p_sqz.add_argument("--teacher-cost", type=float, default=1.20, help="Baseline frontier cost/task in USD")
     p_sqz.add_argument("--student-cost", type=float, default=0.024, help="Target 9B student cost/task in USD")
-    p_sqz.add_argument("--out", default=None, help="Optional JSON output path")
+    p_sqz.add_argument("--out", default=None, help="Optional JSON or bundle directory output path")
     p_sqz.set_defaults(func=cmd_squeeze)
+
+    p_harbor = sub.add_parser("export-harbor", help="Export compiled twins as separate-sandbox Harbor task packages")
+    p_harbor.add_argument("twins", help="Path to a *.twin.json file or directory")
+    p_harbor.add_argument("--out", required=True, help="Output directory for Harbor task folders")
+    p_harbor.add_argument("--no-verify", dest="verify", action="store_false", help="Skip oracle/no-op verification check")
+    p_harbor.add_argument("--json", action="store_true", help="Emit JSON summary")
+    p_harbor.set_defaults(func=cmd_export_harbor, verify=True)
+
+    p_cal = sub.add_parser("calibrate", help="Profile twin learnability (mastered vs GRPO-learnable vs dead 0/k -> CADD unlock)")
+    p_cal.add_argument("twins", help="Path to compiled twins directory or file")
+    p_cal.add_argument("--traces", default=None, help="Optional historical trace corpus to estimate baseline pass rates")
+    p_cal.add_argument("--k", type=int, default=4, help="Rollouts per twin group k (default: 4)")
+    p_cal.add_argument("--json", action="store_true", help="Emit JSON calibration report")
+    p_cal.set_defaults(func=cmd_calibrate)
+
+    p_qry = sub.add_parser("query", help="Run read-only SQL analytics over an audited SQLite trace & failure-cluster store")
+    p_qry.add_argument("sqlite_db", help="Path to audit.sqlite database")
+    p_qry.add_argument("sql", help="Read-only SELECT / WITH SQL query")
+    p_qry.add_argument("--json", action="store_true", help="Emit pretty JSON array")
+    p_qry.set_defaults(func=cmd_query)
+
+    p_prx = sub.add_parser("proxy", help="Start local Model-Gateway HTTP capture proxy with per-trial spend caps")
+    p_prx.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_prx.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+    p_prx.add_argument("--max-trial-spend", type=float, default=2.00, help="Per-trial USD spend cap (default: 2.00)")
+    p_prx.add_argument("--out", default="./gateway_traces.jsonl", help="Output EpisodeIR JSONL file path")
+    p_prx.set_defaults(func=cmd_proxy)
+
+    p_sch = sub.add_parser("schema", help="Print offline JSON Schema for Habit IR, Twin, Sealed Vault, and Verifier Spectrum")
+    p_sch.add_argument(
+        "target",
+        nargs="?",
+        default="all",
+        choices=["all", "episode", "twin", "public_task", "sealed_vault", "spectrum", "receipt", "harness"],
+    )
+    p_sch.set_defaults(func=cmd_schema)
 
     p_demo = sub.add_parser("demo", help="Run 5-second end-to-end local demonstration")
     p_demo.add_argument("--out-dir", default="./habit_demo", help="Output directory for demo artifacts")

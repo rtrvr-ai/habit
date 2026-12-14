@@ -11,6 +11,7 @@ from typing import Any, TextIO
 from . import __version__
 from .audit import audit_corpus
 from .compiler import Sim2RealDriftDetector, compile_episode_to_twin, load_twin, save_twin
+from .harbor import export_twin_to_harbor, verify_harbor_export
 from .ingest import load_traces
 from .ir import StateSnapshot
 from .security import (
@@ -19,7 +20,8 @@ from .security import (
     resolve_confined_path,
     sanitize_untrusted_tool_text,
 )
-from .squeeze import run_four_rung_squeeze
+from .squeeze import calibrate_twin_learnability, run_four_rung_squeeze
+from .store import TraceSQLiteStore
 from .verifier import certify_verifier_ipt
 
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -50,7 +52,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "habit_verify_ipt",
-        "description": "Run 8-family destructive-shortcut and Isomorphic Perturbation (IPT) certification on a compiled twin.",
+        "description": "Run 10-family anti-cheat, anti-farming, and Isomorphic Perturbation (IPT) certification on a compiled twin.",
         "inputSchema": {
             "type": "object",
             "properties": {"twin_path": {"type": "string"}},
@@ -79,6 +81,42 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "twins_dir": {"type": "string"},
             },
             "required": ["traces_path", "twins_dir"],
+        },
+    },
+    {
+        "name": "habit_calibrate",
+        "description": "Profile compiled twins into mastered (k/k), GRPO-learnable (1..k-1), and dead 0/k (auto-unlocked via CADD CoW binary search).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "twins_dir": {"type": "string"},
+                "k": {"type": "integer", "default": 4},
+            },
+            "required": ["twins_dir"],
+        },
+    },
+    {
+        "name": "habit_export_harbor",
+        "description": "Export compiled Habit twins into separate-sandbox Harbor task packages (task.toml, environment/, tests/, solution/).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "twins_dir": {"type": "string"},
+                "out_dir": {"type": "string"},
+            },
+            "required": ["twins_dir", "out_dir"],
+        },
+    },
+    {
+        "name": "habit_query_sql",
+        "description": "Execute a hardened read-only SQL query over an audited Habit SQLite trace & failure-cluster database.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sqlite_path": {"type": "string"},
+                "sql": {"type": "string"},
+            },
+            "required": ["sqlite_path", "sql"],
         },
     },
 ]
@@ -224,6 +262,24 @@ def _dispatch_tool(
             "verified_pass_4": report.verified_pass_4,
             "safety_score": report.safety_score,
         }
+
+    if name == "habit_calibrate":
+        twins_dir = _confine(args["twins_dir"], workspace_root, must_exist=True)
+        twins = [load_twin(p, verify_integrity=True) for p in sorted(twins_dir.glob("*.twin.json"))]
+        cal = calibrate_twin_learnability(twins, k=int(args.get("k", 4)))
+        return dataclasses.asdict(cal)
+
+    if name == "habit_export_harbor":
+        twins_dir = _confine(args["twins_dir"], workspace_root, must_exist=True)
+        out_dir = _confine(args["out_dir"], workspace_root, must_exist=False)
+        twins = [load_twin(p, verify_integrity=True) for p in sorted(twins_dir.glob("*.twin.json"))]
+        exported = [verify_harbor_export(export_twin_to_harbor(sp, out_dir)) for sp in twins]
+        return {"exported_count": len(exported), "tasks": exported}
+
+    if name == "habit_query_sql":
+        db_p = _confine(args["sqlite_path"], workspace_root, must_exist=True)
+        store = TraceSQLiteStore(db_p)
+        return {"rows": store.query(str(args["sql"]))}
 
     raise ValueError(f"Unknown tool: {name}")
 

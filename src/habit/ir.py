@@ -112,7 +112,7 @@ class EpisodeIR(BaseModel):
     instruction: str = ""
     model: str = "unknown"
     seed: int = 0
-    source_protocol: Literal["native", "otel", "openai", "mcp", "playwright"] = "native"
+    source_protocol: Literal["native", "otel", "openai", "mcp", "playwright", "atif"] = "native"
     initial_state: StateSnapshot = Field(default_factory=StateSnapshot)
     final_state: StateSnapshot | None = None
     expected_target_pks: dict[str, list[str]] = Field(default_factory=dict)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .ir import ArtifactBlob, EpisodeIR, EventRecord, HumanRescueDelta, StateSnapshot
 from .receipts import digest
@@ -521,8 +521,360 @@ def parse_langsmith_run_tree(raw: dict[str, Any]) -> EpisodeIR:
     )
 
 
+def parse_atif_record(raw: dict[str, Any]) -> EpisodeIR:
+    """Lower a Harbor Agent Trajectory Interchange Format (ATIF v1.4..v1.8) JSON record into EpisodeIR.
+
+    Preserves `steps[].reasoning_content` into `EventRecord.thought` and recursively inlines
+    nested `subagent_trajectories` referenced via `subagent_trajectory_ref`.
+    """
+    traj = raw.get("trajectory") if isinstance(raw.get("trajectory"), dict) else raw
+    sub_map: dict[str, Any] = {}
+    if isinstance(raw.get("subagent_trajectories"), dict):
+        sub_map.update(raw["subagent_trajectories"])
+    if isinstance(traj.get("subagent_trajectories"), dict):
+        sub_map.update(traj["subagent_trajectories"])
+
+    session_id = str(traj.get("session_id") or raw.get("episode_id") or f"atif_{digest(traj)[:10]}")
+    agent_meta = traj.get("agent") or {}
+    extra = traj.get("extra") or {}
+    model = str(
+        agent_meta.get("model_name")
+        or agent_meta.get("model")
+        or agent_meta.get("name")
+        or "atif-agent"
+    )
+    task_id = str(traj.get("task_id") or extra.get("task_id") or "harbor_atif_task")
+    app_name = str(traj.get("app_name") or extra.get("app_name") or "harbor_sandbox")
+
+    instruction = str(traj.get("instruction") or extra.get("instruction") or "")
+    events: list[EventRecord] = []
+    step_counter = 0
+
+    def _walk_steps(steps_list: list[dict[str, Any]], tag_prefix: list[str]) -> None:
+        nonlocal instruction, step_counter
+        for st in steps_list:
+            src = str(st.get("source") or "agent").lower()
+            msg = str(st.get("message") or "")
+            if src in {"user", "system"}:
+                if src == "user" and not instruction and msg.strip():
+                    instruction = msg.strip()
+                continue
+
+            raw_reasoning = str(st.get("reasoning_content") or "")
+            inline_thought, clean_msg = _split_thought(msg)
+            thought = raw_reasoning if raw_reasoning else inline_thought
+
+            metrics = st.get("metrics") or {}
+            in_tok = int(metrics.get("prompt_tokens") or metrics.get("input_tokens") or 0)
+            out_tok = int(metrics.get("completion_tokens") or metrics.get("output_tokens") or 0)
+            turn_cost = float(
+                metrics.get("cost_usd")
+                or (estimate_turn_cost(model, in_tok, out_tok) if (in_tok or out_tok) else 0.0)
+            )
+            tool_calls = list(st.get("tool_calls") or [])
+            raw_finish = str(st.get("finish_reason") or ("tool_calls" if tool_calls else "stop"))
+            finish = raw_finish if raw_finish in {"stop", "tool_calls", "length", "max_tokens", "error"} else "stop"
+
+            events.append(
+                EventRecord(
+                    step_index=step_counter,
+                    actor="agent",
+                    kind="model_turn",
+                    thought=thought,
+                    response_text=clean_msg,
+                    finish_reason=finish,  # type: ignore[arg-type]
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    max_output_tokens=metrics.get("max_output_tokens"),
+                    cost_usd=turn_cost,
+                    latency_ms=float(metrics.get("latency_ms") or 0.0),
+                    tags=list(tag_prefix),
+                )
+            )
+            step_counter += 1
+
+            calls_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+            for tc in tool_calls:
+                cid = str(tc.get("tool_call_id") or tc.get("id") or f"call_{step_counter}")
+                fn_name = str(tc.get("function_name") or (tc.get("function") or {}).get("name") or tc.get("name") or "tool")
+                raw_args = tc.get("arguments")
+                if raw_args is None and isinstance(tc.get("function"), dict):
+                    raw_args = tc["function"].get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        args = {"raw": raw_args}
+                elif isinstance(raw_args, dict):
+                    args = dict(raw_args)
+                else:
+                    args = {}
+                calls_by_id[cid] = (fn_name, args)
+                kind = "submit" if fn_name in {"submit", "answer_task", "finish"} else "tool_call"
+                events.append(
+                    EventRecord(
+                        step_index=step_counter,
+                        actor="agent",
+                        kind=kind,  # type: ignore[arg-type]
+                        tool_name=fn_name,
+                        arguments=args,
+                        tags=list(tag_prefix),
+                    )
+                )
+                step_counter += 1
+
+            obs = st.get("observation") or {}
+            results = obs.get("results") if isinstance(obs, dict) else []
+            for res in results or []:
+                src_cid = str(res.get("source_call_id") or "")
+                t_name, t_args = calls_by_id.get(src_cid, (str(res.get("tool_name") or "tool"), {}))
+                raw_out = res.get("content")
+                parsed_out: Any = raw_out
+                if isinstance(raw_out, str):
+                    try:
+                        parsed_out = json.loads(raw_out)
+                    except json.JSONDecodeError:
+                        parsed_out = raw_out
+                source_doc = t_args.get("doc_id") or t_args.get("path") or t_args.get("id")
+                events.append(
+                    EventRecord(
+                        step_index=step_counter,
+                        actor="tool",
+                        kind="tool_result",
+                        tool_name=t_name,
+                        arguments=t_args,
+                        output=parsed_out,
+                        source_doc_id=str(source_doc) if source_doc else None,
+                        state_digest_after=digest(parsed_out),
+                        tags=list(tag_prefix),
+                    )
+                )
+                step_counter += 1
+
+                for sub_ref in res.get("subagent_trajectory_ref") or []:
+                    sub_sid = str(sub_ref.get("session_id") if isinstance(sub_ref, dict) else sub_ref)
+                    if sub_sid and sub_sid in sub_map and isinstance(sub_map[sub_sid], dict):
+                        sub_steps = sub_map[sub_sid].get("steps") or []
+                        _walk_steps(sub_steps, [*tag_prefix, f"subagent:{sub_sid}"])
+
+    _walk_steps(list(traj.get("steps") or []), [])
+
+    verifier_reward = raw.get("verifier_reward", traj.get("verifier_reward"))
+    verified_success: bool | None = None
+    if isinstance(verifier_reward, (int, float)):
+        verified_success = float(verifier_reward) >= 1.0
+
+    return EpisodeIR(
+        episode_id=session_id,
+        task_id=task_id,
+        app_name=app_name,
+        instruction=instruction or "Harbor ATIF trajectory",
+        model=model,
+        source_protocol="atif",
+        initial_state=StateSnapshot.model_validate(extra.get("initial_state") or {}),
+        final_state=StateSnapshot.model_validate(extra["final_state"]) if extra.get("final_state") else None,
+        events=events,
+        claimed_success=bool(traj.get("claimed_success", True)),
+        verified_success=verified_success,
+        metadata={"atif_schema_version": str(traj.get("schema_version") or "ATIF-v1.8")},
+    )
+
+
+def episode_to_atif(ep: EpisodeIR) -> dict[str, Any]:
+    """Export an EpisodeIR to Harbor Agent Trajectory Interchange Format (`ATIF-v1.8`)."""
+    atif_steps: list[dict[str, Any]] = [
+        {
+            "step_id": 1,
+            "source": "user",
+            "message": ep.instruction,
+        }
+    ]
+    step_id = 2
+    idx = 0
+    evs = ep.events
+    while idx < len(evs):
+        ev = evs[idx]
+        if ev.kind == "model_turn":
+            step_obj: dict[str, Any] = {
+                "step_id": step_id,
+                "source": "agent",
+                "message": ev.response_text,
+                "reasoning_content": ev.thought,
+                "finish_reason": ev.finish_reason,
+                "metrics": {
+                    "prompt_tokens": ev.input_tokens,
+                    "completion_tokens": ev.output_tokens,
+                    "cost_usd": ev.cost_usd,
+                    "latency_ms": ev.latency_ms,
+                },
+            }
+            tool_calls: list[dict[str, Any]] = []
+            obs_results: list[dict[str, Any]] = []
+            cursor = idx + 1
+            while cursor < len(evs) and evs[cursor].kind in {"tool_call", "submit", "tool_result"}:
+                cev = evs[cursor]
+                if cev.kind in {"tool_call", "submit"}:
+                    cid = f"call_{cev.step_index}"
+                    tool_calls.append(
+                        {
+                            "tool_call_id": cid,
+                            "function_name": cev.tool_name or "submit",
+                            "arguments": cev.arguments,
+                        }
+                    )
+                elif cev.kind == "tool_result":
+                    matched_cid = tool_calls[-1]["tool_call_id"] if tool_calls else f"call_{cev.step_index}"
+                    obs_results.append(
+                        {
+                            "source_call_id": matched_cid,
+                            "content": cev.output if isinstance(cev.output, str) else json.dumps(cev.output, sort_keys=True),
+                        }
+                    )
+                cursor += 1
+            if tool_calls:
+                step_obj["tool_calls"] = tool_calls
+            if obs_results:
+                step_obj["observation"] = {"results": obs_results}
+            atif_steps.append(step_obj)
+            step_id += 1
+            idx = cursor
+        else:
+            # Standalone tool call or result without a preceding model_turn
+            cid = f"call_{ev.step_index}"
+            step_obj = {
+                "step_id": step_id,
+                "source": "agent",
+                "message": ev.response_text,
+                "reasoning_content": ev.thought,
+                "tool_calls": [
+                    {
+                        "tool_call_id": cid,
+                        "function_name": ev.tool_name or ev.kind,
+                        "arguments": ev.arguments,
+                    }
+                ],
+            }
+            if ev.output is not None:
+                step_obj["observation"] = {
+                    "results": [
+                        {
+                            "source_call_id": cid,
+                            "content": ev.output if isinstance(ev.output, str) else json.dumps(ev.output, sort_keys=True),
+                        }
+                    ]
+                }
+            atif_steps.append(step_obj)
+            step_id += 1
+            idx += 1
+
+    return {
+        "schema_version": "ATIF-v1.8",
+        "session_id": ep.episode_id,
+        "task_id": ep.task_id,
+        "app_name": ep.app_name,
+        "agent": {
+            "name": "habit-agent",
+            "model_name": ep.model,
+        },
+        "steps": atif_steps,
+        "final_metrics": {
+            "total_prompt_tokens": sum(e.input_tokens for e in ep.events),
+            "total_completion_tokens": sum(e.output_tokens for e in ep.events),
+            "total_cost_usd": ep.total_cost_usd,
+            "total_steps": len(atif_steps),
+        },
+    }
+
+
+def _flatten_otlp_resource_spans(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Unwrap OTLP JSON `{'resourceSpans': [...]}` into flat span dicts for `parse_otel_spans`."""
+    flat: list[dict[str, Any]] = []
+    for rs in raw.get("resourceSpans") or []:
+        res_attrs: dict[str, Any] = {}
+        for kv in (rs.get("resource") or {}).get("attributes") or []:
+            k = kv.get("key")
+            val_obj = kv.get("value") or {}
+            v = next(iter(val_obj.values()), None) if isinstance(val_obj, dict) else val_obj
+            if k:
+                res_attrs[k] = v
+        for ss in rs.get("scopeSpans") or rs.get("instrumentationLibrarySpans") or []:
+            for sp in ss.get("spans") or []:
+                attrs = dict(res_attrs)
+                raw_sp_attrs = sp.get("attributes")
+                if isinstance(raw_sp_attrs, dict):
+                    attrs.update(raw_sp_attrs)
+                elif isinstance(raw_sp_attrs, list):
+                    for kv in raw_sp_attrs:
+                        k = kv.get("key")
+                        val_obj = kv.get("value") or {}
+                        v = next(iter(val_obj.values()), None) if isinstance(val_obj, dict) else val_obj
+                        if k:
+                            attrs[k] = v
+                flat.append(
+                    {
+                        "trace_id": sp.get("traceId") or sp.get("trace_id") or "otlp_trace",
+                        "span_id": sp.get("spanId") or sp.get("span_id"),
+                        "name": sp.get("name"),
+                        "start_time": int(sp.get("startTimeUnixNano") or sp.get("start_time") or 0),
+                        "attributes": attrs,
+                    }
+                )
+    return flat
+
+
+def _is_atif_dict(rec: dict[str, Any]) -> bool:
+    sv = str(rec.get("schema_version") or "")
+    if sv.upper().startswith("ATIF"):
+        return True
+    if isinstance(rec.get("trajectory"), dict):
+        tsv = str(rec["trajectory"].get("schema_version") or "")
+        if tsv.upper().startswith("ATIF") or "steps" in rec["trajectory"]:
+            return True
+    return "steps" in rec and ("session_id" in rec or "agent" in rec)
+
+
+def _dispatch_single_record(rec: dict[str, Any]) -> list[EpisodeIR]:
+    if "resourceSpans" in rec and isinstance(rec.get("resourceSpans"), list):
+        return parse_otel_spans(_flatten_otlp_resource_spans(rec))
+    if _is_atif_dict(rec):
+        return [parse_atif_record(rec)]
+    if "log" in rec and isinstance(rec.get("log"), dict) and "entries" in rec["log"]:
+        return [parse_playwright_har(rec)]
+    if "child_runs" in rec and isinstance(rec.get("child_runs"), list):
+        return [parse_langsmith_run_tree(rec)]
+    if "events" in rec and ("initial_state" in rec or "source_protocol" in rec):
+        return [parse_native_record(rec)]
+    if "jsonrpc_frames" in rec or "frames" in rec:
+        return [parse_mcp_transcript(rec)]
+    if "messages" in rec or "inputs" in rec:
+        return [parse_openai_or_langsmith_record(rec)]
+    if "attributes" in rec:
+        return parse_otel_spans([rec])
+    return [parse_native_record(rec)]
+
+
+def iter_traces(path: str | Path) -> Iterator[EpisodeIR]:
+    """Stream traces in O(1) line memory for JSONL files, or auto-detect single/array JSON payloads."""
+    target = Path(path)
+    with target.open("r", encoding="utf-8") as fh:
+        first_chunk = fh.read(4096)
+        if not first_chunk.strip():
+            return
+        fh.seek(0)
+        lead = first_chunk.lstrip()
+        # Fast O(1)-memory streaming path for newline-delimited JSONL
+        if lead.startswith("{") and "\n{" in first_chunk:
+            for line in fh:
+                stripped = line.strip()
+                if stripped:
+                    for ep in _dispatch_single_record(json.loads(stripped)):
+                        yield ep
+            return
+
+    for ep in load_traces(target):
+        yield ep
 def load_traces(path: str | Path) -> list[EpisodeIR]:
-    """Auto-detect trace format (native, OTel spans, OpenAI/Anthropic, LangSmith, MCP, or W3C HAR)."""
+    """Auto-detect trace format (native, ATIF v1.4..v1.8, OTel/OTLP spans, OpenAI/Anthropic, LangSmith, MCP, or W3C HAR)."""
     target = Path(path)
     text = target.read_text(encoding="utf-8").strip()
     if not text:
@@ -534,6 +886,10 @@ def load_traces(path: str | Path) -> list[EpisodeIR]:
         records = list(loaded) if isinstance(loaded, list) else [loaded]
     elif text.startswith("{") and "\n{" not in text:
         loaded = json.loads(text)
+        if "resourceSpans" in loaded and isinstance(loaded["resourceSpans"], list):
+            return parse_otel_spans(_flatten_otlp_resource_spans(loaded))
+        if _is_atif_dict(loaded):
+            return [parse_atif_record(loaded)]
         if "log" in loaded and isinstance(loaded["log"], dict) and "entries" in loaded["log"]:
             return [parse_playwright_har(loaded)]
         if "episodes" in loaded and isinstance(loaded["episodes"], list):
@@ -551,18 +907,5 @@ def load_traces(path: str | Path) -> list[EpisodeIR]:
 
     episodes: list[EpisodeIR] = []
     for rec in records:
-        if "log" in rec and isinstance(rec.get("log"), dict) and "entries" in rec["log"]:
-            episodes.append(parse_playwright_har(rec))
-        elif "child_runs" in rec and isinstance(rec.get("child_runs"), list):
-            episodes.append(parse_langsmith_run_tree(rec))
-        elif "events" in rec and ("initial_state" in rec or "source_protocol" in rec):
-            episodes.append(parse_native_record(rec))
-        elif "jsonrpc_frames" in rec or "frames" in rec:
-            episodes.append(parse_mcp_transcript(rec))
-        elif "messages" in rec or "inputs" in rec:
-            episodes.append(parse_openai_or_langsmith_record(rec))
-        elif "attributes" in rec:
-            episodes.extend(parse_otel_spans([rec]))
-        else:
-            episodes.append(parse_native_record(rec))
+        episodes.extend(_dispatch_single_record(rec))
     return episodes

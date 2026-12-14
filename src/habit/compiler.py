@@ -15,7 +15,15 @@ from .ltl import LTLRuleSpec
 from .receipts import digest
 from .scrub import ConstraintPreservingScrubber
 from .security import SecurityViolationError
-from .twin import RelationalInvariant, TwinAction, TwinSpec, VerifierAssertionSpec
+from .spectrum import SpectrumCheckSpec, auto_select_verifier_segment
+from .twin import (
+    PublicTwinTask,
+    RelationalInvariant,
+    SealedVerifierVault,
+    TwinAction,
+    TwinSpec,
+    VerifierAssertionSpec,
+)
 from .verifier import IPTCertificationReport, certify_verifier_ipt
 
 
@@ -29,10 +37,39 @@ def _detect_pk(rows: list[dict[str, Any]]) -> str:
     return next(iter(sample.keys()), "id")
 
 
+_GENERIC_SUBMIT_STUBS = {"", "done", "complete", "completed", "verified", "ok", "submitted"}
+
+
+def _extract_authoritative_submit_answer(
+    ep: EpisodeIR,
+    explicit_checks: list[SpectrumCheckSpec] | None = None,
+) -> Any:
+    if explicit_checks:
+        for chk in explicit_checks:
+            if chk.target == "submitted_answer" and chk.expected is not None:
+                return chk.expected
+    if "expected_answer" in ep.metadata and ep.metadata["expected_answer"] is not None:
+        return ep.metadata["expected_answer"]
+    if ep.human_rescue:
+        for ev in reversed(ep.human_rescue.corrective_events):
+            if ev.kind == "submit" or ev.tool_name == "submit":
+                ans = ev.arguments.get("answer", ev.arguments)
+                if str(ans).strip().lower() not in _GENERIC_SUBMIT_STUBS:
+                    return ans
+    if ep.verified_success is True:
+        for ev in reversed(ep.events):
+            if ev.kind == "submit" or ev.tool_name == "submit":
+                ans = ev.arguments.get("answer", ev.arguments)
+                if str(ans).strip().lower() not in _GENERIC_SUBMIT_STUBS:
+                    return ans
+    return None
+
+
 def _extract_reference_actions(
     ep: EpisodeIR,
     target_state: StateSnapshot,
     pks: dict[str, str],
+    submit_answer: Any = None,
 ) -> list[TwinAction]:
     """Synthesize a clean deterministic reference action sequence from a passing or human-rescued run."""
     actions: list[TwinAction] = []
@@ -123,7 +160,8 @@ def _extract_reference_actions(
         if rule.operator == "response" and rule.target_tool != "submit":
             actions.append(TwinAction(tool_name=rule.target_tool, arguments=dict(rule.target_arg_match)))
 
-    actions.append(TwinAction(tool_name="submit", arguments={"answer": "verified"}))
+    final_ans = submit_answer if submit_answer is not None else "verified"
+    actions.append(TwinAction(tool_name="submit", arguments={"answer": final_ans}))
     return actions
 
 
@@ -133,6 +171,7 @@ def compile_episode_to_twin(
     scrub: bool = True,
     certify_ipt: bool = True,
     salt: str = "habit-local-zero-pii",
+    spectrum_checks: list[SpectrumCheckSpec] | None = None,
 ) -> tuple[TwinSpec, IPTCertificationReport | None]:
     """Compile a single failed/passing/human-rescued EpisodeIR into a certified TwinSpec."""
     ep = ConstraintPreservingScrubber(salt=salt).scrub_episode(raw_episode)[0] if scrub else raw_episode.model_copy(deep=True)
@@ -185,8 +224,21 @@ def compile_episode_to_twin(
                 if diff:
                     expected_rows.setdefault(table, {})[pk_val] = diff
 
+    auth_submit_answer = _extract_authoritative_submit_answer(ep, spectrum_checks)
+    resolved_spectrum_checks: list[SpectrumCheckSpec] = list(spectrum_checks or [])
+    if not resolved_spectrum_checks and auth_submit_answer is not None:
+        if (
+            (not expected_rows and not target_state.workbooks)
+            or "expected_answer" in ep.metadata
+            or bool(ep.metadata.get("attach_spectrum_check", False))
+        ):
+            field_hint = str(ep.metadata.get("answer_field_name") or "submitted_answer")
+            resolved_spectrum_checks.append(
+                auto_select_verifier_segment(field_hint, auth_submit_answer, check_id=f"auto_{field_hint}")
+            )
+
     # Fallback when trace had no post-state mutation yet (e.g. truncated run with expected_target_pks)
-    if not expected_rows and not target_state.workbooks and init_state.tables:
+    if not expected_rows and not target_state.workbooks and not resolved_spectrum_checks and init_state.tables:
         first_t = next(iter(init_state.tables.keys()))
         rows = init_state.tables[first_t]
         if rows:
@@ -256,7 +308,7 @@ def compile_episode_to_twin(
                 )
             )
 
-    ref_actions = _extract_reference_actions(ep, target_state, pks)
+    ref_actions = _extract_reference_actions(ep, target_state, pks, submit_answer=auth_submit_answer)
     spec = TwinSpec(
         twin_id=f"twin_{ep.task_id}_{digest(ep.episode_id)[:8]}",
         task_id=ep.task_id,
@@ -274,6 +326,7 @@ def compile_episode_to_twin(
             required_workbook_cells=req_wb_cells,
             authoritative_sources=list(dict.fromkeys(ep.authoritative_sources)),
             ltl_rules=ltl_specs,
+            spectrum_checks=resolved_spectrum_checks,
             preserve_unlisted_rows=True,
         ),
         reference_actions=ref_actions,
@@ -435,3 +488,36 @@ def load_twin(path: str | Path, *, verify_integrity: bool = True) -> TwinSpec:
                 f"CNSA 2.0 SHA-384 training-twin integrity check failed for {path} (possible data poisoning or tampering)"
             )
     return spec
+
+
+def save_twin_sealed(spec: TwinSpec, out_dir: str | Path) -> tuple[Path, Path]:
+    """Save split `<twin_id>.public.json` (agent-safe) and `<twin_id>.vault.json` (verifier-only)."""
+    directory = Path(out_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    pub, vault = spec.split_sealed()
+    pub_path = directory / f"{spec.twin_id}.public.json"
+    vault_path = directory / f"{spec.twin_id}.vault.json"
+    pub_path.write_text(json.dumps(pub.model_dump(mode="json"), indent=2, sort_keys=True), encoding="utf-8")
+    vault_path.write_text(json.dumps(vault.model_dump(mode="json"), indent=2, sort_keys=True), encoding="utf-8")
+    return pub_path, vault_path
+
+
+def load_twin_sealed(
+    public_path: str | Path,
+    vault_path: str | Path,
+    *,
+    verify_integrity: bool = True,
+) -> tuple[PublicTwinTask, SealedVerifierVault]:
+    """Load and cryptographically verify split PublicTwinTask and SealedVerifierVault files."""
+    pub = PublicTwinTask.model_validate_json(Path(public_path).read_text(encoding="utf-8"))
+    vault = SealedVerifierVault.model_validate_json(Path(vault_path).read_text(encoding="utf-8"))
+    if pub.twin_id != vault.twin_id:
+        raise SecurityViolationError(
+            f"Twin ID mismatch between {public_path} ({pub.twin_id}) and {vault_path} ({vault.twin_id})"
+        )
+    if verify_integrity:
+        if pub.public_sha384 and not hmac.compare_digest(pub.compute_public_sha384(), pub.public_sha384):
+            raise SecurityViolationError(f"CNSA 2.0 SHA-384 integrity check failed for PublicTwinTask {public_path}")
+        if vault.vault_sha384 and not hmac.compare_digest(vault.compute_vault_sha384(), vault.vault_sha384):
+            raise SecurityViolationError(f"CNSA 2.0 SHA-384 integrity check failed for SealedVerifierVault {vault_path}")
+    return pub, vault

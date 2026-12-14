@@ -26,6 +26,7 @@ from .ltl import LTLRuleSpec, LTLStreamMonitor
 from .provenance import ProvenanceLedger
 from .receipts import EpisodeReceipt, digest, digest_sha384, hash_directory, hash_file
 from .security import SecurityViolationError, open_hardened_sqlite, resolve_confined_path
+from .spectrum import SpectrumCheckSpec
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
@@ -58,6 +59,7 @@ class VerifierAssertionSpec(BaseModel):
     # {workbook_name: {sheet_name: {coord: {"value": float, "require_dynamic_formula": True}}}}
     authoritative_sources: list[str] = Field(default_factory=list)
     ltl_rules: list[LTLRuleSpec] = Field(default_factory=list)
+    spectrum_checks: list[SpectrumCheckSpec] = Field(default_factory=list)
     preserve_unlisted_rows: bool = True
 
 
@@ -118,12 +120,155 @@ class TwinSpec(BaseModel):
             self.model_dump(mode="json", exclude={"integrity_sha384"})
         )
 
+    def split_sealed(self) -> tuple["PublicTwinTask", "SealedVerifierVault"]:
+        """Split TwinSpec into an agent-safe PublicTwinTask and an external SealedVerifierVault."""
+        if not self.schema_fingerprint_sha256:
+            self.schema_fingerprint_sha256 = self.compute_schema_fingerprint()
+        pub = PublicTwinTask(
+            twin_id=self.twin_id,
+            task_id=self.task_id,
+            app_name=self.app_name,
+            instruction=self.instruction,
+            source_episode_ids=list(self.source_episode_ids),
+            initial_state=self.initial_state.model_copy(deep=True),
+            primary_keys=dict(self.primary_keys),
+            known_columns={k: list(v) for k, v in self.known_columns.items()},
+            epistemic_unknown_columns={k: list(v) for k, v in self.epistemic_unknown_columns.items()},
+            supported_tools=list(self.supported_tools),
+            recorded_custom_responses=copy_json_value(self.recorded_custom_responses),
+            schema_fingerprint_sha256=self.schema_fingerprint_sha256,
+        )
+        pub.public_sha384 = pub.compute_public_sha384()
+        vault = SealedVerifierVault(
+            twin_id=self.twin_id,
+            verifier=self.verifier.model_copy(deep=True),
+            invariants=[inv.model_copy(deep=True) for inv in self.invariants],
+            reference_actions=[act.model_copy(deep=True) for act in self.reference_actions],
+            ipt_certified=self.ipt_certified,
+            ipt_mutation_score=self.ipt_mutation_score,
+        )
+        vault.vault_sha384 = vault.compute_vault_sha384()
+        return pub, vault
+
+    @classmethod
+    def from_sealed(cls, public_task: "PublicTwinTask", vault: "SealedVerifierVault") -> "TwinSpec":
+        if public_task.twin_id != vault.twin_id:
+            raise SecurityViolationError(
+                f"Twin ID mismatch between PublicTwinTask ({public_task.twin_id}) and SealedVerifierVault ({vault.twin_id})"
+            )
+        spec = cls(
+            twin_id=public_task.twin_id,
+            task_id=public_task.task_id,
+            app_name=public_task.app_name,
+            instruction=public_task.instruction,
+            source_episode_ids=list(public_task.source_episode_ids),
+            initial_state=public_task.initial_state.model_copy(deep=True),
+            primary_keys=dict(public_task.primary_keys),
+            known_columns={k: list(v) for k, v in public_task.known_columns.items()},
+            epistemic_unknown_columns={k: list(v) for k, v in public_task.epistemic_unknown_columns.items()},
+            supported_tools=list(public_task.supported_tools),
+            recorded_custom_responses=copy_json_value(public_task.recorded_custom_responses),
+            invariants=[inv.model_copy(deep=True) for inv in vault.invariants],
+            verifier=vault.verifier.model_copy(deep=True),
+            reference_actions=[act.model_copy(deep=True) for act in vault.reference_actions],
+            ipt_certified=vault.ipt_certified,
+            ipt_mutation_score=vault.ipt_mutation_score,
+            schema_fingerprint_sha256=public_task.schema_fingerprint_sha256,
+        )
+        spec.integrity_sha384 = spec.compute_integrity_sha384()
+        return spec
+
+
+def copy_json_value(val: Any) -> Any:
+    return json.loads(json.dumps(val))
+
+
+class PublicTwinTask(BaseModel):
+    """Agent-visible task payload containing ZERO grading targets, LTL rules, or reference actions."""
+
+    twin_id: str
+    task_id: str
+    app_name: str = "workspace"
+    instruction: str = ""
+    source_episode_ids: list[str] = Field(default_factory=list)
+    initial_state: StateSnapshot = Field(default_factory=StateSnapshot)
+    primary_keys: dict[str, str] = Field(default_factory=dict)
+    known_columns: dict[str, list[str]] = Field(default_factory=dict)
+    epistemic_unknown_columns: dict[str, list[str]] = Field(default_factory=dict)
+    supported_tools: list[str] = Field(default_factory=list)
+    recorded_custom_responses: dict[str, Any] = Field(default_factory=dict)
+    schema_fingerprint_sha256: str = ""
+    public_sha384: str = ""
+
+    def compute_public_sha384(self) -> str:
+        return digest_sha384(self.model_dump(mode="json", exclude={"public_sha384"}))
+
+    def to_stripped_twin_spec(self) -> TwinSpec:
+        """Build an internal runtime TwinSpec stripped of all verifier targets and reference solutions."""
+        return TwinSpec(
+            twin_id=self.twin_id,
+            task_id=self.task_id,
+            app_name=self.app_name,
+            instruction=self.instruction,
+            source_episode_ids=list(self.source_episode_ids),
+            initial_state=self.initial_state.model_copy(deep=True),
+            primary_keys=dict(self.primary_keys),
+            known_columns={k: list(v) for k, v in self.known_columns.items()},
+            epistemic_unknown_columns={k: list(v) for k, v in self.epistemic_unknown_columns.items()},
+            supported_tools=list(self.supported_tools),
+            recorded_custom_responses=copy_json_value(self.recorded_custom_responses),
+            invariants=[],
+            verifier=VerifierAssertionSpec(),
+            reference_actions=[],
+            schema_fingerprint_sha256=self.schema_fingerprint_sha256,
+        )
+
+
+class SealedVerifierVault(BaseModel):
+    """Verifier-only grading vault kept outside the agent sandbox and Python object graph."""
+
+    twin_id: str
+    verifier: VerifierAssertionSpec = Field(default_factory=VerifierAssertionSpec)
+    invariants: list[RelationalInvariant] = Field(default_factory=list)
+    reference_actions: list[TwinAction] = Field(default_factory=list)
+    ipt_certified: bool = False
+    ipt_mutation_score: float = 0.0
+    vault_sha384: str = ""
+
+    def compute_vault_sha384(self) -> str:
+        return digest_sha384(self.model_dump(mode="json", exclude={"vault_sha384"}))
+
+    def verify(
+        self,
+        handle_or_submission: "AgentTwinHandle | dict[str, Any]",
+        *,
+        public_task: PublicTwinTask | None = None,
+        embedding_fn: Any = None,
+        judge_fn: Any = None,
+    ) -> Any:
+        from .verifier import verify_sealed_episode
+
+        if isinstance(handle_or_submission, AgentTwinHandle):
+            pt = public_task or handle_or_submission.public_task
+        elif public_task is not None:
+            pt = public_task
+        else:
+            raise ValueError("public_task is required when verifying a serialized submission dict")
+        return verify_sealed_episode(
+            pt,
+            self,
+            handle_or_submission,
+            embedding_fn=embedding_fn,
+            judge_fn=judge_fn,
+        )
+
 
 class ForkableTwinEnv:
     """Stateful OpenEnv-compatible environment with CoW `checkpoint`, `fork`, and `restore`."""
 
-    def __init__(self, spec: TwinSpec, *, work_root: str | Path | None = None):
+    def __init__(self, spec: TwinSpec, *, work_root: str | Path | None = None, skip_inline_verify: bool = False):
         self.spec = spec
+        self._skip_inline_verify = skip_inline_verify
         self._owns_temp = work_root is None
         self.root = Path(work_root) if work_root is not None else Path(tempfile.mkdtemp(prefix="habit_twin_"))
         self.root.mkdir(parents=True, exist_ok=True)
@@ -536,7 +681,7 @@ class ForkableTwinEnv:
 
         reward = 0.0
         receipt_dict: dict[str, Any] | None = None
-        if self.done:
+        if self.done and not self._skip_inline_verify:
             from .verifier import verify_twin_episode
 
             verdict = verify_twin_episode(self)
@@ -547,7 +692,7 @@ class ForkableTwinEnv:
             "step_index": step_idx,
             "state_sha256": ev.state_digest_after,
             "ood_tainted": self.bundle.ood_tainted,
-            "ltl_step_violations": [v.detail for v in ltl_Step_violations],
+            "ltl_step_violations": [] if self._skip_inline_verify else [v.detail for v in ltl_Step_violations],
             "ltl_latency_ms": round(self.ltl_monitor.last_step_latency_ms, 4),
             "receipt": receipt_dict,
         }
@@ -557,3 +702,101 @@ class ForkableTwinEnv:
         from .verifier import verify_twin_episode
 
         return verify_twin_episode(self).receipt
+
+
+class AgentTwinHandle:
+    """Zero-leakage agent sandbox handle built strictly from PublicTwinTask.
+
+    Enforces:
+    1. Physical separation of SealedVerifierVault (zero expected_rows, spectrum_checks, or reference_actions in memory).
+    2. Single-Graded-Submit Rule: zero mid-episode reward leakage (`reward == 0.0` always) and sealed post-submit state.
+    """
+
+    def __init__(self, public_task: PublicTwinTask, *, work_root: str | Path | None = None):
+        self.public_task = public_task
+        self._env = ForkableTwinEnv(
+            public_task.to_stripped_twin_spec(),
+            work_root=work_root,
+            skip_inline_verify=True,
+        )
+
+    @property
+    def instruction(self) -> str:
+        return self.public_task.instruction
+
+    @property
+    def supported_tools(self) -> list[str]:
+        return list(self.public_task.supported_tools)
+
+    @property
+    def done(self) -> bool:
+        return self._env.done
+
+    @property
+    def submitted_answer(self) -> Any:
+        return self._env.submitted_answer
+
+    def reset(self) -> dict[str, Any]:
+        return self._env.reset()
+
+    def close(self) -> None:
+        self._env.close()
+
+    def state_snapshot(self) -> StateSnapshot:
+        return self._env.state_snapshot()
+
+    def state_sha256(self) -> str:
+        return self._env.state_sha256()
+
+    def checkpoint(self) -> ForkHandle:
+        return self._env.checkpoint()
+
+    def fork_handle(self, snapshot_id: str, count: int = 1) -> list["AgentTwinHandle"]:
+        forked_envs = self._env.fork_env(snapshot_id, count=count)
+        handles: list[AgentTwinHandle] = []
+        for f_env in forked_envs:
+            f_env._skip_inline_verify = True
+            h = object.__new__(AgentTwinHandle)
+            h.public_task = self.public_task
+            h._env = f_env
+            handles.append(h)
+        return handles
+
+    def restore(self, snapshot_id: str) -> None:
+        self._env.restore(snapshot_id)
+
+    def step(self, action: TwinAction | dict[str, Any]) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
+        if self._env.done:
+            return (
+                {
+                    "status": "SINGLE_SUBMIT_ALREADY_SEALED",
+                    "error": "Episode already submitted; single-graded-submit rule blocks post-submit probing.",
+                },
+                0.0,
+                True,
+                {"sealed": True, "state_sha256": self._env.state_sha256()},
+            )
+        obs, _zero_reward, done, info = self._env.step(action)
+        safe_info = {
+            "step_index": info["step_index"],
+            "state_sha256": info["state_sha256"],
+            "ood_tainted": info["ood_tainted"],
+        }
+        return obs, 0.0, done, safe_info
+
+    def export_sealed_submission(self) -> dict[str, Any]:
+        """Serialize final state, trajectory events, and provenance for cross-container Harbor grading."""
+        assert self._env.bundle is not None
+        return {
+            "twin_id": self.public_task.twin_id,
+            "episode_id": self._env.bundle.episode_id,
+            "initial_state_sha256": self._env._initial_state_sha256,
+            "final_state_sha256": self._env.state_sha256(),
+            "final_state": self._env.state_snapshot().model_dump(mode="json"),
+            "event_log": list(self._env.bundle.event_log),
+            "provenance": self._env.bundle.provenance.snapshot(),
+            "submitted_answer": self._env.submitted_answer,
+            "ood_tainted": self._env.bundle.ood_tainted,
+            "done": self._env.done,
+            "step_count": self._env.bundle.step_index,
+        }

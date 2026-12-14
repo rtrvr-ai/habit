@@ -20,10 +20,11 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from .audit import CorpusAuditSummary
+from .audit import CorpusAuditSummary, audit_corpus
+from .ir import EpisodeIR
 from .receipts import digest
-from .twin import ForkableTwinEnv, TwinAction, TwinSpec
-from .verifier import verify_twin_episode
+from .twin import AgentTwinHandle, ForkableTwinEnv, PublicTwinTask, TwinAction, TwinSpec
+from .verifier import verify_sealed_episode, verify_twin_episode
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +462,158 @@ def sleep_phase_consolidate(
 
 
 # ---------------------------------------------------------------------------
+# Pre-Training Learnability & Curriculum Profiler (`habit calibrate`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TwinCalibrationItem:
+    twin_id: str
+    task_id: str
+    rollouts_k: int
+    passes: int
+    pass_rate: float
+    reward_variance: float
+    curriculum_bucket: str  # "mastered", "grpo_learnable", "dead_zero_variance"
+    recommended_stage: str
+    cadd_unlocked_pivot: CADDPivotExample | None = None
+
+
+@dataclass
+class LearnabilityCalibrationReport:
+    total_twins: int
+    rollouts_k: int
+    mastered_count: int
+    grpo_learnable_count: int
+    dead_zero_variance_count: int
+    dead_fraction_pct: float
+    compute_saved_pct: float
+    cadd_unlocked_count: int
+    items: list[TwinCalibrationItem] = field(default_factory=list)
+
+
+def calibrate_twin_learnability(
+    twins: list[TwinSpec],
+    *,
+    k: int = 4,
+    rollout_pass_counts: dict[str, int] | None = None,
+    episodes: list[EpisodeIR] | None = None,
+    policy_fn: Callable[[PublicTwinTask, int], list[TwinAction]] | None = None,
+    auto_unlock_dead_with_cadd: bool = True,
+) -> LearnabilityCalibrationReport:
+    """Profile compiled twins before RL to eliminate zero-variance compute waste and unlock dead 0/k tasks.
+
+    - `mastered` (`k/k` passes, variance = 0)        -> Skip RL compute; keep in Sleep-Phase regression bank.
+    - `grpo_learnable` (`1..k-1` passes, var > 0)    -> Direct GiGPO / GSPO online RL via `HabitTRLEnv`.
+    - `dead_zero_variance` (`0/k` passes, var = 0)   -> Unlock via O(log T) CADD CoW binary-search pivot extraction.
+    """
+    if k < 2:
+        raise ValueError("Calibration rollout group size k must be >= 2")
+
+    empirical_rate_by_task: dict[str, float] = {}
+    if episodes:
+        aud = audit_corpus(episodes, pass_k=k)
+        for tm in aud.task_metrics:
+            empirical_rate_by_task[tm.task_id] = tm.pass_at_1
+
+    items: list[TwinCalibrationItem] = []
+    mastered = 0
+    learnable = 0
+    dead = 0
+    unlocked = 0
+
+    for spec in twins:
+        failing_rollout: list[TwinAction] | None = None
+        if rollout_pass_counts is not None and spec.twin_id in rollout_pass_counts:
+            passes = max(0, min(k, int(rollout_pass_counts[spec.twin_id])))
+        elif policy_fn is not None:
+            pub, vault = spec.split_sealed()
+            passes = 0
+            for seed_i in range(k):
+                acts = policy_fn(pub, seed_i)
+                handle = AgentTwinHandle(pub)
+                try:
+                    handle.reset()
+                    for act in acts:
+                        handle.step(act)
+                    if not handle.done:
+                        handle.step(TwinAction(tool_name="submit", arguments={"answer": "incomplete"}))
+                    verdict = verify_sealed_episode(pub, vault, handle)
+                finally:
+                    handle.close()
+                if verdict.strict_pass:
+                    passes += 1
+                elif failing_rollout is None:
+                    failing_rollout = list(acts)
+        elif spec.task_id in empirical_rate_by_task:
+            passes = int(round(empirical_rate_by_task[spec.task_id] * k))
+        else:
+            # Default conservative pre-training prior for newly compiled failure/rescue twins: 0/k
+            passes = 0
+
+        p = round(passes / k, 4)
+        variance = round(p * (1.0 - p), 4)
+        cadd_pivot: CADDPivotExample | None = None
+
+        if passes == k:
+            bucket = "mastered"
+            stage = "skip_rl_keep_in_sleep_regression_bank"
+            mastered += 1
+        elif passes == 0:
+            bucket = "dead_zero_variance"
+            stage = "unlock_with_cadd_cow_binary_search_then_grpo"
+            dead += 1
+            if auto_unlock_dead_with_cadd:
+                if failing_rollout is None:
+                    if len(spec.reference_actions) >= 2:
+                        failing_rollout = list(spec.reference_actions[:-2]) + [
+                            TwinAction(tool_name="submit", arguments={"answer": "dead_0_of_k_student_attempt"})
+                        ]
+                    else:
+                        failing_rollout = [TwinAction(tool_name="submit", arguments={"answer": "dead_0_of_k_student_attempt"})]
+                cadd_pivot = find_causal_pivot_cadd(
+                    spec,
+                    failing_rollout,
+                    rescue_policy_fn=lambda _env, step_i, s=spec: list(s.reference_actions[step_i:]),
+                )
+                unlocked += 1
+        else:
+            bucket = "grpo_learnable"
+            stage = "direct_gigpo_gspo_online_rl"
+            learnable += 1
+
+        items.append(
+            TwinCalibrationItem(
+                twin_id=spec.twin_id,
+                task_id=spec.task_id,
+                rollouts_k=k,
+                passes=passes,
+                pass_rate=p,
+                reward_variance=variance,
+                curriculum_bucket=bucket,
+                recommended_stage=stage,
+                cadd_unlocked_pivot=cadd_pivot,
+            )
+        )
+
+    total = len(twins)
+    dead_pct = round(100.0 * dead / total, 2) if total > 0 else 0.0
+    # Both mastered (k/k) and uncalibrated dead (0/k) waste 100% of naive GRPO rollouts
+    saved_pct = round(100.0 * (mastered + dead) / total, 2) if total > 0 else 0.0
+    return LearnabilityCalibrationReport(
+        total_twins=total,
+        rollouts_k=k,
+        mastered_count=mastered,
+        grpo_learnable_count=learnable,
+        dead_zero_variance_count=dead,
+        dead_fraction_pct=dead_pct,
+        compute_saved_pct=saved_pct,
+        cadd_unlocked_count=unlocked,
+        items=items,
+    )
+
+
+# ---------------------------------------------------------------------------
 # End-to-End 4-Rung Continual Squeeze Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -685,7 +838,61 @@ if __name__ == "__main__":
 '''
     trainer_path.write_text(trainer_script, encoding="utf-8")
 
-    # 6. Rung 4 Online Non-Exchangeable ACI Router config
+    # 6. Runnable Hugging Face TRL OpenEnv GRPOTrainer script (`environment_factory=HabitTRLEnv.factory(...)`)
+    grpo_trainer_path = bundle_dir / "train_grpo_openenv_trl.py"
+    grpo_script = f'''"""Auto-generated Habit OpenEnv + Hugging Face TRL GRPOTrainer script for {target_student_model}.
+
+Usage:
+    pip install torch transformers peft trl datasets rtrvr-habit
+    python train_grpo_openenv_trl.py --twins ../twins --output-dir ./grpo_adapter
+"""
+
+from __future__ import annotations
+
+import argparse
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train Habit OpenEnv GRPO student adapter via TRL environment_factory")
+    parser.add_argument("--model", default="{target_student_model}")
+    parser.add_argument("--twins", required=True, help="Directory of compiled Habit *.twin.json or *.public.json twins")
+    parser.add_argument("--output-dir", default="./grpo_adapter")
+    args = parser.parse_args()
+
+    from datasets import Dataset
+    from habit.compiler import load_twin
+    from habit.trl_env import HabitTRLEnv, trl_reward_func
+    from pathlib import Path
+    from trl import GRPOConfig, GRPOTrainer
+
+    twin_files = sorted(Path(args.twins).glob("*.twin.json"))
+    prompts = [load_twin(p).instruction for p in twin_files] or ["Complete the workspace task and call submit."]
+    ds = Dataset.from_dict({{"prompt": prompts}})
+
+    cfg = GRPOConfig(
+        output_dir=args.output_dir,
+        num_generations=4,
+        per_device_train_batch_size=4,
+        max_completion_length=1024,
+        logging_steps=1,
+    )
+    trainer = GRPOTrainer(
+        model=args.model,
+        args=cfg,
+        train_dataset=ds,
+        reward_funcs=[trl_reward_func],
+        environment_factory=HabitTRLEnv.factory(args.twins),
+    )
+    trainer.train()
+    trainer.save_model(args.output_dir)
+
+
+if __name__ == "__main__":
+    main()
+'''
+    grpo_trainer_path.write_text(grpo_script, encoding="utf-8")
+
+    # 7. Rung 4 Online Non-Exchangeable ACI Router config
     router = NonExchangeableACIRouter(
         target_risk_alpha=0.05,
         student_step_cost_usd=round(report.squeezed_cost_per_task_usd / 10.0, 5),
@@ -700,5 +907,6 @@ if __name__ == "__main__":
         "skills_dir": str(skills_dir),
         "cadd_dataset": str(cadd_path),
         "trl_trainer": str(trainer_path),
+        "trl_grpo_openenv_trainer": str(grpo_trainer_path),
         "router_config": str(router_path),
     }
