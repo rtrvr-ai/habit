@@ -5,6 +5,7 @@
 Habit converts live production agent traces and 15-second human operator rescues into PII-clean, forkable stateful sandboxes (`OpenEnv`), audits hidden cost waste without flaky LLM judges, and continuously compresses \$1.20+ frontier runs down to ~\$0.03 small-model runs with `100%` deterministic safety.
 
 - **Product Overview:** https://rtrvr.ai/habit
+- **PyPI Package:** `pip install rtrvr-habit` / `uvx rtrvr-habit` (exposes `habit` CLI & `import habit`)
 - **Technical Guide (Train AI Agents on Logs):** https://rtrvr.ai/train-ai-agents
 - **Coding-Agent Skill (`SKILL.md`):** https://rtrvr.ai/habit/skill.md
 - **Peer-Reviewed Research Foundation:** [DeepWork (`arXiv:2612.08483`)](https://rtrvr.ai/deepwork)
@@ -13,19 +14,18 @@ Habit converts live production agent traces and 15-second human operator rescues
 
 ```bash
 # 1. Run an instant end-to-end local demo (generates sample enterprise traces, audits, compiles twins, and runs 4-rung squeeze)
-uv run habit demo --out-dir ./habit_demo
+uvx rtrvr-habit demo --out-dir ./habit_demo
 
 # 2. Audit your existing OTel, OpenAI/LangSmith, or MCP JSONL traces for hidden waste & fake passes
-uv run habit audit ./prod_traces.jsonl --html ./audit_report.html
+uvx rtrvr-habit audit ./prod_traces.jsonl --html ./audit_report.html
 
 # 3. Compile failures and 15-second human rescues into zero-PII, 100% IPT-certified OpenEnv twins
-uv run habit compile ./prod_traces.jsonl --only failures,rescues --out ./twins/
+uvx rtrvr-habit compile ./prod_traces.jsonl --only failures,rescues --out ./twins/
 
-# 4. Run zero-LLM-judge deterministic regression gates locally or in GitHub Actions CI
-uv run pytest --twins ./twins/ --pass-k 4
-
-# 5. Export deployable Squeeze Bundle (harness_patch.json, skills/*.md, cadd_dataset.jsonl, train_olora_trl.py, router_config.json)
-uv run habit squeeze ./prod_traces.jsonl --twins ./twins/ --out ./squeeze_bundle/
+# 4. Install locally to run zero-LLM-judge pytest gates and 4-rung squeeze bundles
+uv pip install rtrvr-habit
+pytest --twins ./twins/ --pass-k 4
+habit squeeze ./prod_traces.jsonl --twins ./twins/ --out ./squeeze_bundle/
 ```
 
 ## Supported Trace & Artifact Formats Out of the Box

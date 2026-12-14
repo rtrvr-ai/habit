@@ -3,7 +3,7 @@ requires = ["hatchling>=1.24.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "habit"
+name = "rtrvr-habit"
 version = "0.1.0"
 description = "Train agents on production traces: compile logs and human rescues into zero-judge RL sandboxes and cut token costs 20x."
 readme = "README.md"
@@ -49,6 +49,7 @@ dev = [
 
 [project.scripts]
 habit = "habit.cli:main"
+rtrvr-habit = "habit.cli:main"
 
 [project.entry-points.pytest11]
 habit = "habit.pytest_plugin"

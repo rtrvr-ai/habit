@@ -11,14 +11,14 @@ Use Habit whenever the developer wants to diagnose failed or expensive agent tra
 
 1. **Audit Traces First (Zero API Keys Required):**
    ```bash
-   uv run habit audit <traces.jsonl> --html ./habit_audit.html
+   uvx rtrvr-habit audit <traces.jsonl> --html ./habit_audit.html
    ```
    Inspect the five non-LLM metrics: Truncation Tax, Zero-Gain Loop Burn, Causal Provenance Score, Collateral Blast Radius, LTL Ordering Violations, and `Cost per Strict Pass^4`.
 
 2. **Compile Failures & Human Rescues into Certified Twins:**
    ```bash
-   uv run habit compile <traces.jsonl> --only failures,rescues --out ./twins/
-   uv run habit verify ./twins/
+   uvx rtrvr-habit compile <traces.jsonl> --only failures,rescues --out ./twins/
+   uvx rtrvr-habit verify ./twins/
    ```
    Confirm every generated `*.twin.json` hits a **100% IPT Verifier Mutation Score** across all 8 cheat families.
 
