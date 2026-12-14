@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "habit"
+version = "0.1.0"
+description = "Train agents on production traces: compile logs and human rescues into zero-judge RL sandboxes and cut token costs 20x."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [
+  { name = "Retriever AI", email = "founders@rtrvr.ai" },
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Framework :: Pytest",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Testing",
+  "Typing :: Typed",
+]
+keywords = [
+  "ai-agents",
+  "reinforcement-learning",
+  "openenv",
+  "distillation",
+  "mcp",
+  "agent-evaluation",
+  "continual-learning",
+  "retriever-ai",
+]
+dependencies = [
+  "pydantic>=2.7.0",
+  "openpyxl>=3.1.2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.2.0",
+]
+
+[project.scripts]
+habit = "habit.cli:main"
+
+[project.entry-points.pytest11]
+habit = "habit.pytest_plugin"
+
+[project.urls]
+Homepage = "https://rtrvr.ai/habit"
+Documentation = "https://rtrvr.ai/train-ai-agents"
+Repository = "https://github.com/rtrvr-ai/habit"
+Research = "https://rtrvr.ai/deepwork"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/habit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

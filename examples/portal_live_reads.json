@@ -1,0 +1,27 @@
+{
+  "tables": {
+    "invoices": [
+      {
+        "invoice_id": "INV-101",
+        "vendor_name": "Sarah Jenkins",
+        "subtotal": 1200.0,
+        "tax": 99.0,
+        "total": 1299.0,
+        "status": "pending"
+      },
+      {
+        "invoice_id": "INV-102",
+        "vendor_name": "Neighbor Vendor",
+        "subtotal": 800.0,
+        "tax": 66.0,
+        "total": 866.0,
+        "status": "pending"
+      }
+    ]
+  },
+  "files": {
+    "contract_101.txt": "Approved vendor contract INV-101 ceiling 1500.00"
+  },
+  "workbooks": {},
+  "dom": {}
+}
