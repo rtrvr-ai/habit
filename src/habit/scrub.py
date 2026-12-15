@@ -24,8 +24,9 @@ _CARD_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 _SECRET_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
 )
-_PERSON_FIELD_KEYS = {"name", "full_name", "customer_name", "patient_name", "contact_name", "vendor_name", "owner_name"}
-_FREE_TEXT_KEYS = {"notes", "comment", "memo", "description", "clinical_note", "private_note"}
+_EXPLICIT_PERSON_FIELD_KEYS = {"full_name", "customer_name", "patient_name", "contact_name", "vendor_name", "owner_name"}
+_HUMAN_NAME_VALUE_RE = re.compile(r"^[A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+)+$")
+_FREE_TEXT_KEYS = {"notes", "comment", "memo", "clinical_note", "private_note"}
 _SAFE_ENUM_VALUES = {
     "pending",
     "approved",
@@ -41,6 +42,24 @@ _SAFE_ENUM_VALUES = {
     "verified",
 }
 _ID_LIKE_KEY = re.compile(r"(?:^id$|_id$|_pk$|_code$|_sku$|step_index|tokens|count|seed)", re.IGNORECASE)
+
+
+def _passes_luhn(digits: str) -> bool:
+    """Validate ISO/IEC 7812 Luhn checksum + major card IIN prefix (3/4/5/6) to avoid matching Unix timestamps."""
+    if len(digits) < 13 or len(digits) > 19 or not digits.isdigit():
+        return False
+    if digits[0] not in {"3", "4", "5", "6"}:
+        return False
+    total = 0
+    reverse_digits = digits[::-1]
+    for idx, ch in enumerate(reverse_digits):
+        n = ord(ch) - 48
+        if idx % 2 == 1:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
 
 
 @dataclass
@@ -74,12 +93,19 @@ class ConstraintPreservingScrubber:
             factor += 0.14
         return round(factor, 4)
 
+    def scrub_text(self, text: str, *, key_hint: str = "") -> tuple[str, ScrubReport]:
+        rep = ScrubReport()
+        return self.scrub_string(text, rep, key_hint=key_hint), rep
+
     def scrub_string(self, text: str, report: ScrubReport, *, key_hint: str = "") -> str:
         if not text:
             return text
 
         low_key = key_hint.lower()
-        if low_key in _PERSON_FIELD_KEYS and text.lower() not in _SAFE_ENUM_VALUES:
+        is_person_field = low_key in _EXPLICIT_PERSON_FIELD_KEYS or (
+            low_key == "name" and bool(_HUMAN_NAME_VALUE_RE.match(text.strip()))
+        )
+        if is_person_field and text.lower() not in _SAFE_ENUM_VALUES:
             clean_raw = text.strip()
             h = self._seeded_hash(clean_raw)[:6].upper()
             synthetic = f"Person_{h}"
@@ -135,7 +161,7 @@ class ConstraintPreservingScrubber:
         def _sub_card(m: re.Match[str]) -> str:
             raw = m.group(0)
             digits_only = re.sub(r"\D", "", raw)
-            if len(digits_only) < 13 or len(digits_only) > 19:
+            if not _passes_luhn(digits_only):
                 return raw
             report.redacted_secrets += 1
             report.scrubbed_tokens.add(raw)
@@ -216,20 +242,30 @@ class ConstraintPreservingScrubber:
 
         return updated
 
-    def _walk(self, node: Any, factor: float, report: ScrubReport, key_hint: str = "") -> Any:
+    def _walk(
+        self,
+        node: Any,
+        factor: float,
+        report: ScrubReport,
+        key_hint: str = "",
+        *,
+        scale_numbers: bool = True,
+    ) -> Any:
         if isinstance(node, str):
-            # Do not corrupt spreadsheet formulas starting with '='
-            if node.startswith("="):
+            # Do not corrupt single-line Excel formulas (e.g. '=SUM(B2:B4)'), while still scrubbing '===' terminal outputs
+            if node.startswith("=") and not node.startswith("==") and "\n" not in node and "\r" not in node and "@" not in node:
                 return node
             return self.scrub_string(node, report, key_hint=key_hint)
         if isinstance(node, list):
-            return [self._walk(item, factor, report, key_hint=key_hint) for item in node]
+            return [self._walk(item, factor, report, key_hint=key_hint, scale_numbers=scale_numbers) for item in node]
         if isinstance(node, dict):
             scrubbed = {
-                k: self._walk(v, factor, report, key_hint=str(k))
+                (self.scrub_string(k, report) if isinstance(k, str) and ("@" in k or "sk-" in k) else k): self._walk(
+                    v, factor, report, key_hint=str(k), scale_numbers=scale_numbers
+                )
                 for k, v in node.items()
             }
-            if self.zero_raw_leaf_numbers:
+            if self.zero_raw_leaf_numbers and scale_numbers:
                 scrubbed = self._synthesize_row_numbers(scrubbed, factor, report)
             return scrubbed
         return node
@@ -241,7 +277,7 @@ class ConstraintPreservingScrubber:
         payload = copy.deepcopy(episode.model_dump(mode="json"))
 
         # 1. Scrub structured state first so entity names populate `_token_map` consistently,
-        #    then scrub free-text instruction and event turns so prompt-to-table entity references stay aligned.
+        #    then scrub free-text instruction, events, rescue notes, and metadata so zero PII survives anywhere.
         for field_name in ("initial_state", "final_state", "artifacts", "instruction"):
             if payload.get(field_name) is not None:
                 payload[field_name] = self._walk(payload[field_name], factor, report, key_hint=field_name)
@@ -253,12 +289,46 @@ class ConstraintPreservingScrubber:
 
         if payload.get("human_rescue"):
             hr = payload["human_rescue"]
+            if hr.get("reason"):
+                hr["reason"] = self._walk(hr["reason"], factor, report, key_hint="reason", scale_numbers=False)
             if hr.get("verified_post_state"):
                 hr["verified_post_state"] = self._walk(hr["verified_post_state"], factor, report)
             for cev in hr.get("corrective_events", []):
                 for ev_key in ("arguments", "output", "mutated_fields", "response_text"):
                     if cev.get(ev_key) is not None:
                         cev[ev_key] = self._walk(cev[ev_key], factor, report, key_hint=ev_key)
+
+        for meta_field in ("metadata", "app_name", "authoritative_sources", "ltl_rules"):
+            if payload.get(meta_field) is not None:
+                payload[meta_field] = self._walk(
+                    payload[meta_field],
+                    factor,
+                    report,
+                    key_hint=meta_field,
+                    scale_numbers=False,
+                )
+
+        if self._token_map:
+            ordered_tokens = sorted(self._token_map.items(), key=lambda kv: -len(kv[0]))
+
+            def _apply_token_map(obj: Any) -> Any:
+                if isinstance(obj, str):
+                    if obj.startswith("=") and not obj.startswith("==") and "\n" not in obj and "@" not in obj:
+                        return obj
+                    res = obj
+                    for raw_ent, synth_ent in ordered_tokens:
+                        if raw_ent in res:
+                            res = res.replace(raw_ent, synth_ent)
+                    return res
+                if isinstance(obj, list):
+                    return [_apply_token_map(x) for x in obj]
+                if isinstance(obj, dict):
+                    return {k: _apply_token_map(v) for k, v in obj.items()}
+                return obj
+
+            for top_key in ("initial_state", "final_state", "artifacts", "instruction", "events", "human_rescue", "metadata", "app_name"):
+                if payload.get(top_key) is not None:
+                    payload[top_key] = _apply_token_map(payload[top_key])
 
         clean_ep = EpisodeIR.model_validate(payload)
         verify_zero_pii_leak(clean_ep, report.scrubbed_tokens)
@@ -278,5 +348,5 @@ def verify_zero_pii_leak(episode: EpisodeIR, forbidden_raw_tokens: set[str] | No
     if _SECRET_RE.search(serialized):
         raise ValueError("Zero-Leak Gate blocked unredacted API/Bearer secret")
     for raw_tok in forbidden_raw_tokens or set():
-        if len(raw_tok) >= 5 and raw_tok in serialized:
+        if len(raw_tok) >= 5 and re.search(rf"(?<![A-Za-z0-9_]){re.escape(raw_tok)}(?![A-Za-z0-9_])", serialized):
             raise ValueError(f"Zero-Leak Gate blocked surviving raw token: {raw_tok[:4]}***")

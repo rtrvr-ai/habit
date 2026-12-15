@@ -137,6 +137,18 @@ def test_zero_raw_leaf_scrubber_preserves_linear_accounting_equality() -> None:
     assert math.isclose(row["subtotal"] + row["tax"], row["total"], abs_tol=1e-2)
     assert report.preserved_linear_equalities >= 1
 
+    # Also verify metadata, human_rescue.reason, and MCP {"name": "read_file"} tool identifiers scrub cleanly
+    rec.episode.metadata = {"recorded_tool_outputs": {"git_remote": "origin\tgit@github.com:org/repo.git"}, "tool": {"name": "read_file"}}
+    rec.record_tool_step("read_file", {"name": "read_file"}, "ok")
+    rec.begin_human_rescue("Contact dev@corp.internal before retrying")
+    rec.finish_human_rescue(rec.episode.initial_state)
+    clean_ep2, report2 = ConstraintPreservingScrubber(salt="unit-test-salt-2").scrub_episode(rec.episode)
+    verify_zero_pii_leak(clean_ep2, report2.scrubbed_tokens)
+    dumped2 = clean_ep2.model_dump_json()
+    assert "git@github.com" not in dumped2
+    assert "dev@corp.internal" not in dumped2
+    assert clean_ep2.metadata["tool"]["name"] == "read_file"
+
 
 def test_sdk_human_rescue_hook_and_decorator(tmp_path: Path) -> None:
     out_file = tmp_path / "recorded.jsonl"

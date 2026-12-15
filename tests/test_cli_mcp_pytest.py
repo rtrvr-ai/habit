@@ -29,7 +29,7 @@ def test_cli_demo_verify_drift_and_mcp_roundtrip(tmp_path: Path) -> None:
     assert init_resp is not None and init_resp["result"]["serverInfo"]["name"] == "habit-mcp"
 
     list_resp = handle_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert list_resp is not None and len(list_resp["result"]["tools"]) == 8
+    assert list_resp is not None and len(list_resp["result"]["tools"]) == 11
 
     call_resp = handle_mcp_request(
         {

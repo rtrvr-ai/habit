@@ -1,6 +1,6 @@
 ---
 name: habit
-description: Audit production agent traces without an LLM judge, query SQLite failure clusters, compile failed or human-steered runs into sealed OpenEnv and Harbor sandboxes with 5-segment gated verifiers, calibrate RL learnability, and cut frontier agent costs 20x via Habit (rtrvr.ai/habit).
+description: Discover failed or human-steered local CLI and MCP sessions, benchmark Model x Harness matrices (frontier and open-source), prune CLAUDE.md/AGENTS.md context rules empirically, audit production traces in SQLite without an LLM judge, and compile sealed OpenEnv and Harbor sandboxes via Habit (rtrvr.ai/habit).
 ---
 
 # Habit Coding-Agent Skill (`rtrvr.ai/habit`)
@@ -37,5 +37,15 @@ Use Habit whenever the developer wants to diagnose failed or expensive agent tra
    uv run habit schema all
    ```
 
-5. **MCP Server Mode:**
-   Run `habit mcp` to expose `habit_audit`, `habit_compile`, `habit_verify_ipt`, `habit_check_drift`, `habit_squeeze`, `habit_calibrate`, `habit_export_harbor`, and `habit_query_sql` over JSON-RPC stdio.
+5. **Personal Failure Discovery, Model x Harness Arena & `CLAUDE.md` Rule Optimization (`v0.3.0`):**
+   ```bash
+   uvx rtrvr-habit sources --add "my-cli=/path/to/logs.jsonl:jsonl"
+   uvx rtrvr-habit discover --max-files 60 --compile-out ./.habit/tasks
+   uvx rtrvr-habit connect
+   uvx rtrvr-habit arena ./.habit/tasks --harnesses habit-mcp,claude-code,codex --models claude-sonnet-4-6,ollama/qwen4:35b --svg ./scorecard.svg
+   uvx rtrvr-habit optimize-rules ./CLAUDE.md --tasks ./.habit/tasks --out ./CLAUDE.optimized.md
+   uvx rtrvr-habit ui
+   ```
+
+6. **MCP Server Mode:**
+   Run `habit mcp` to expose `habit_discover`, `habit_save_feedback`, `habit_arena`, `habit_audit`, `habit_compile`, `habit_verify_ipt`, `habit_check_drift`, `habit_squeeze`, `habit_calibrate`, `habit_export_harbor`, and `habit_query_sql` over JSON-RPC stdio.

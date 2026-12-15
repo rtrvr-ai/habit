@@ -9,9 +9,21 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import __version__
+from .arena import run_arena_matrix
 from .audit import audit_corpus
 from .compiler import Sim2RealDriftDetector, compile_episode_to_twin, load_twin, save_twin
+from .git_sandbox import (
+    ArenaTaskSpec,
+    SealedArenaVault,
+    calibrate_arena_task_v4v,
+    compile_session_to_arena_task,
+    detect_repo_test_commands,
+    extract_steering_constraints,
+    load_arena_tasks,
+    save_arena_task,
+)
 from .harbor import export_twin_to_harbor, verify_harbor_export
+from .importers import discover_sessions
 from .ingest import load_traces
 from .ir import StateSnapshot
 from .security import (
@@ -117,6 +129,52 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "sql": {"type": "string"},
             },
             "required": ["sqlite_path", "sql"],
+        },
+    },
+    {
+        "name": "habit_discover",
+        "description": "Scan local agent session transcripts (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Goose, or custom paths) for failures and human steering.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "custom_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional explicit file/directory/glob paths for custom or niche CLI session logs.",
+                },
+                "limit": {"type": "integer", "default": 20},
+                "only_flagged": {"type": "boolean", "default": True},
+                "compile_out_dir": {"type": "string", "description": "Optional directory inside workspace to compile top discovered sessions into sealed Arena tasks."},
+            },
+        },
+    },
+    {
+        "name": "habit_save_feedback",
+        "description": "Save an in-session agent mistake and human correction/feedback directly as a sealed Habit Arena benchmark task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "instruction": {"type": "string", "description": "Original task prompt given to the agent."},
+                "human_feedback": {"type": "string", "description": "What the agent did wrong and the constraint or fix required."},
+                "title": {"type": "string"},
+                "test_command": {"type": "string", "description": "Optional deterministic test command (e.g. 'pytest -q')."},
+                "out_dir": {"type": "string", "default": ".habit/tasks"},
+            },
+            "required": ["instruction", "human_feedback"],
+        },
+    },
+    {
+        "name": "habit_arena",
+        "description": "Run Habit Model x Harness Arena matrix across compiled sealed tasks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tasks_dir": {"type": "string", "default": ".habit/tasks"},
+                "harnesses": {"type": "array", "items": {"type": "string"}},
+                "models": {"type": "array", "items": {"type": "string"}},
+                "trials_k": {"type": "integer", "default": 1},
+                "max_trial_spend_usd": {"type": "number", "default": 2.0},
+            },
         },
     },
 ]
@@ -280,6 +338,96 @@ def _dispatch_tool(
         db_p = _confine(args["sqlite_path"], workspace_root, must_exist=True)
         store = TraceSQLiteStore(db_p)
         return {"rows": store.query(str(args["sql"]))}
+
+    if name == "habit_discover":
+        extra = [str(p) for p in (args.get("custom_paths") or []) if str(p).strip()]
+        sessions, statuses = discover_sessions(
+            extra_paths=extra or None,
+            only_flagged=bool(args.get("only_flagged", True)),
+            limit=int(args.get("limit", 20)),
+        )
+        compiled_out = []
+        if args.get("compile_out_dir"):
+            out_dir = _confine(str(args["compile_out_dir"]), workspace_root, must_exist=False)
+            for s in sessions:
+                t_spec, v_spec, v4v = compile_session_to_arena_task(s, scrub_pii=True, calibrate_v4v=True)
+                pub_p, _ = save_arena_task(t_spec, v_spec, out_dir)
+                compiled_out.append(
+                    {
+                        "task_id": t_spec.task_id,
+                        "path": str(pub_p),
+                        "v4v_calibrated": t_spec.v4v_calibrated,
+                        "v4v_detail": v4v.detail if v4v else "",
+                    }
+                )
+        return {
+            "sources": [st.to_dict() for st in statuses],
+            "discovered_count": len(sessions),
+            "sessions": [s.to_summary_dict() for s in sessions],
+            "compiled_tasks": compiled_out,
+        }
+
+    if name == "habit_save_feedback":
+        ws_root = Path(workspace_root).resolve() if workspace_root is not None else Path.cwd().resolve()
+        out_dir = _confine(str(args.get("out_dir") or ".habit/tasks"), workspace_root, must_exist=False)
+        instr = str(args["instruction"]).strip()
+        fb = str(args["human_feedback"]).strip()
+        title = str(args.get("title") or instr[:72]).strip()
+
+        snap_file = ws_root / ".habit" / "snapshots" / "latest.json"
+        base_sha = ""
+        dirty_patch = ""
+        if snap_file.is_file():
+            try:
+                snap = json.loads(snap_file.read_text(encoding="utf-8"))
+                base_sha = str(snap.get("head_commit") or "")
+                dirty_patch = str(snap.get("dirty_patch") or "")
+            except Exception:
+                pass
+
+        forbidden, required, checks = extract_steering_constraints([fb])
+        t_cmds = [str(args["test_command"]).strip()] if args.get("test_command") else detect_repo_test_commands(ws_root)
+
+        task = ArenaTaskSpec(
+            title=title,
+            mode="repo_git",
+            source_id="mcp_live_feedback",
+            instruction=instr,
+            steering_notes=[fb],
+            repo_root=str(ws_root),
+            base_commit=base_sha,
+            pre_turn_dirty_patch=dirty_patch,
+        )
+        vault = SealedArenaVault(
+            task_id=task.task_id,
+            mode="repo_git",
+            test_commands=t_cmds,
+            forbidden_diff_substrings=forbidden,
+            required_diff_substrings=required,
+            spectrum_checks=checks,
+        )
+        v4v = calibrate_arena_task_v4v(task, vault)
+        pub_p, vault_p = save_arena_task(task, vault, out_dir)
+        return {
+            "saved": True,
+            "task_id": task.task_id,
+            "public_task_path": str(pub_p),
+            "sealed_vault_path": str(vault_p),
+            "v4v_baseline_rejected": v4v.failed_baseline_rejected,
+            "test_commands": t_cmds,
+        }
+
+    if name == "habit_arena":
+        t_dir = _confine(str(args.get("tasks_dir") or ".habit/tasks"), workspace_root, must_exist=True)
+        pairs = load_arena_tasks(t_dir)
+        rep = run_arena_matrix(
+            pairs,
+            harnesses=list(args.get("harnesses") or ["habit-mcp"]),
+            models=list(args.get("models") or ["claude-sonnet-4-6"]),
+            trials_k=int(args.get("trials_k", 1)),
+            max_trial_spend_usd=float(args.get("max_trial_spend_usd", 2.0)),
+        )
+        return rep.to_dict()
 
     raise ValueError(f"Unknown tool: {name}")
 

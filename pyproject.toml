@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rtrvr-habit"
-version = "0.2.0"
-description = "Train AI agents on production traces: 5-segment gated verifiers, sealed Harbor/TRL OpenEnv twins, SQLite trace analytics, and 20x cost compression."
+version = "0.3.0"
+description = "Turn failed AI agent sessions & human steering into sealed benchmarks, Model x Harness Arenas (frontier + OSS), and 20x cheaper habits."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }

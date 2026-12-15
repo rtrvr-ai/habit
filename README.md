@@ -1,8 +1,8 @@
 # Habit: Train Agents on Production Traces
 
-**Offline Agent Sandboxes, 5-Segment Gated Verifiers & 20x Lower Run Cost by [Retriever AI](https://rtrvr.ai/habit)**
+**Offline Agent Sandboxes, Model x Harness Arena & 5-Segment Gated Verifiers by [Retriever AI](https://rtrvr.ai/habit)**
 
-Habit turns production AI agent traces and human-in-the-loop steering into PII-free, forkable sandboxes (`OpenEnv` / `Harbor` / Hugging Face `TRL`), grades runs across the full 5-segment verifier spectrum with sealed anti-cheat vaults, queries failure clusters in SQLite, and cuts \$1.20+ frontier runs down to ~\$0.03 on a 9B model.
+Habit turns local coding/MCP sessions, production AI agent traces, and human-in-the-loop steering into de-identified, forkable sandboxes (`OpenEnv` / `Harbor` / Hugging Face `TRL` / zero-history `git archive`). Benchmark closed frontier models against local or cloud open-source models (`ollama/*`, `openrouter/*`, `vllm/*`) across harnesses, prune bloated `CLAUDE.md` and `AGENTS.md` context files empirically, grade runs across 5 verifier types behind sealed anti-cheat vaults, and train small open models to match 44x-larger frontier baselines at a fraction of the run cost (\$0.13 vs. \$2.92 across 12 browser tasks; 4x lower cost per completed task across 24 tasks).
 
 - **Product Overview:** https://rtrvr.ai/habit
 - **PyPI Package:** `pip install rtrvr-habit` / `uvx rtrvr-habit` (exposes `habit` CLI & `import habit`)
@@ -11,7 +11,38 @@ Habit turns production AI agent traces and human-in-the-loop steering into PII-f
 - **Coding-Agent Skill (`SKILL.md`):** https://rtrvr.ai/habit/skill.md
 - **Peer-Reviewed Research Foundation:** [DeepWork (`arXiv:2612.08483`)](https://rtrvr.ai/deepwork)
 
-## Quickstart (Zero Signup, Offline in 60 Seconds)
+## Personal Session Discovery & Model x Harness Arena (`v0.3.0`)
+
+Turn daily CLI and app failures or human steering across **Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Goose, OpenCode, or any custom CLI path** into a private regression suite and benchmark closed frontier models alongside open-source models (`ollama/*`, `openrouter/*`, `vllm/*`) without needing to fine-tune weights:
+
+```bash
+# 1. Discover failed, looping, or human-steered local sessions offline & inspect resolved paths
+uvx rtrvr-habit discover --max-files 60 --compile-out ./.habit/tasks
+
+# Override any detected path or add any niche CLI (JSONL, JSON, SQLite, Markdown, ATIF, OTLP)
+habit sources --set claude-code=/custom/logs --add "aider=.aider.chat.history.md:markdown"
+
+# 2. Wire 3ms git pre-turn snapshot hooks & habit_save_feedback MCP tool into Claude Code, Cursor & Codex
+habit connect
+
+# 3. Benchmark Model x Harness matrix (frontier + local Ollama + cloud OSS) & export Release-Day SVG Scorecard
+habit arena ./.habit/tasks \
+  --harnesses habit-mcp,claude-code,codex,opencode \
+  --models claude-sonnet-4-6,openrouter/deepseek/deepseek-v4,ollama/qwen4:35b \
+  --custom-harness "my-cli=my-cli run --model {model} {prompt}:openai" \
+  --svg ./scorecard.svg --theme obsidian
+
+# Or run a 2-second zero-API-key Arena demo locally:
+uvx rtrvr-habit arena --demo --out-dir ./habit_arena_demo
+
+# 4. Empirically A/B test & prune dead token bloat from CLAUDE.md / AGENTS.md
+habit optimize-rules ./CLAUDE.md --tasks ./.habit/tasks --out ./CLAUDE.optimized.md
+
+# 5. Launch the local offline Habit Arena web workspace (127.0.0.1, Sources, Inbox, Matrix, Rules A/B & SVG Scorecard)
+habit ui
+```
+
+## Production Trace Audit, Twins & 4-Rung Cost Squeeze
 
 ```bash
 # 1. Run an instant end-to-end local demo (traces -> SQLite audit -> sealed twins -> 4-rung squeeze)
@@ -25,19 +56,19 @@ uvx rtrvr-habit query ./audit.sqlite "SELECT failure_bucket, COUNT(*) AS runs, S
 uvx rtrvr-habit compile ./prod_traces.jsonl --out ./twins/ --sealed
 uvx rtrvr-habit export-harbor ./twins/ --out ./harbor_tasks/
 
-# 4. Profile twin learnability (unlock dead 0/4 tasks via CADD CoW binary search) & run pytest / squeeze
+# 4. Profile twin learnability (recover dead 0/4 tasks via CADD CoW binary search) & run pytest / squeeze
 uv pip install rtrvr-habit
 habit calibrate ./twins/ --traces ./prod_traces.jsonl --k 4
 pytest --twins ./twins/ --pass-k 4
 habit squeeze ./prod_traces.jsonl --twins ./twins/ --out ./squeeze_bundle/
 ```
 
-## Developer Plug-In Ergonomics (`v0.2.0`)
+## Developer Plug-In Ergonomics (`v0.3.0`)
 
 ```python
-from habit import HabitTRLEnv, SpectrumCheckSpec, register_verifier, trl_reward_func
+from habit import HabitTRLEnv, register_harness, register_importer, register_verifier
 
-# 1-line custom verifier plugin on any of the 5 verifier segments
+# 1-line custom verifier, custom session importer, or custom Arena harness
 @register_verifier("valid_po_code")
 def check_po(actual, expected, context) -> float:
     return 1.0 if str(actual).startswith(str(expected)) else 0.0
@@ -68,7 +99,9 @@ Every soft metric is multiplicatively gated behind hard trajectory and side-effe
 - **10-Family Anti-Cheat & `IPT` Certification:** Every compiled twin is probed against 10 adversarial shortcut families: early no-op submit, row deletion, zero-read blind guess, neighbor broadcast write, disguised Excel tautology, LTL precedence bypass, Isomorphic Value Perturbation stale replay, epistemic OOD transition taint, partial-credit farming, and rubric prompt-injection + VFS grader-path traversal.
 - **Universal Trace & Harbor Compatibility:** Ingests Harbor `ATIF` (`ATIF-v1.4..v1.8`, preserving `reasoning_content` and nested `subagent_trajectories`), OpenTelemetry/OTLP `resourceSpans`, OpenAI/Anthropic Messages, LangSmith run trees, MCP JSON-RPC transcripts, and Playwright W3C `.har` captures in `O(1)` streaming memory (`iter_traces`), and exports spec-compliant separate-sandbox Harbor task packages (`habit export-harbor`).
 - **Trial Validity & `<0.1ms` Eval-Awareness Screening:** Separates transient infrastructure failures (`HTTP 429`/`502`/`503`/timeout/OOM) from agent reasoning failures so `Pass^k` denominators and negative RL pairs stay clean, while screening thoughts and tool arguments for grader-file probing (`/tests/`, `reward.txt`, `sealed_verifier`).
-- **Pre-Training Learnability Profiler (`habit calibrate`) + `O(log T)` `CADD`:** Partitions twins into `mastered` (`k/k`, skip wasted RL rollouts), `grpo_learnable` (`1..k-1`, direct `GiGPO`/`GSPO`), and `dead_zero_variance` (`0/k`, unlocked via copy-on-write binary-search causal pivot extraction).
+- **Pre-Training Learnability Profiler (`habit calibrate`) + `O(log T)` `CADD`:** Partitions twins into `mastered` (`k/k`, skip wasted RL rollouts), `grpo_learnable` (`1..k-1`, direct `GiGPO`/`GSPO`), and `dead_zero_variance` (`0/k`, recovered via copy-on-write binary-search causal pivot extraction).
+- **Dual-Mode Personal Arena & Bi-Directional `V4V` Calibration:** Compiles coding failures into zero-history orphan `git archive` sandboxes (blocking `git log` time-travel, untracked diff bypasses, and test deletion) and non-git MCP sessions into decision-point continuation twins, verifying both `V(Failed Baseline) == 0.0` and `V(Human Fix) == 1.0`, while `HabitModelGatewayProxy` provides a full 2-way cross-protocol bridge (`Anthropic /v1/messages <-> OpenAI /v1/chat/completions` for Ollama, OpenRouter, vLLM, and Claude) and enforces Ollama `num_ctx >= 32768`.
+- **Localhost CSRF & DNS-Rebinding Hardened Workspace (`habit ui`):** Confined to `127.0.0.1` by default with strict `Host`, `Origin`, `Sec-Fetch-Site`, and `Content-Type: application/json` guards, `4 MiB` frame caps, `X-Frame-Options: DENY`, and XSS-escaped bootstrap/SVG rendering.
 
 ## NSA 2026 Security & CNSA 2.0 Post-Quantum Baseline
 
