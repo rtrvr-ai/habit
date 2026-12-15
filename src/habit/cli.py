@@ -1,4 +1,4 @@
-"""Habit CLI (`audit`, `compile`, `verify`, `drift`, `squeeze`, `calibrate`, `export-harbor`, `query`, `proxy`, `schema`, `demo`, `mcp`)."""
+"""Habit CLI (`discover`, `sources`, `connect`, `arena`, `optimize-rules`, `ui`, `audit`, `compile`, `verify`, `drift`, `squeeze`, `calibrate`, `export-harbor`, `query`, `proxy`, `schema`, `demo`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from .audit import audit_corpus, format_terminal_scorecard, write_html_report
+from .arena import (
+    HarnessAdapterSpec,
+    format_arena_terminal_table,
+    list_harnesses_status,
+    optimize_context_rules,
+    run_arena_matrix,
+)
 from .compiler import (
     Sim2RealDriftDetector,
     compile_episode_to_twin,
@@ -20,7 +27,25 @@ from .compiler import (
     save_twin,
     save_twin_sealed,
 )
+from .git_sandbox import (
+    ArenaTaskSpec,
+    SealedArenaVault,
+    calibrate_arena_task_v4v,
+    capture_git_pre_turn_snapshot,
+    compile_session_to_arena_task,
+    install_agent_hooks,
+    load_arena_tasks,
+    save_arena_task,
+)
 from .harbor import export_twin_to_harbor, verify_harbor_export
+from .importers import (
+    SessionSourceSpec,
+    discover_sessions,
+    load_sources_config,
+    parse_custom_source_arg,
+    resolve_session_sources,
+    save_sources_config,
+)
 from .ingest import load_traces
 from .ir import ArtifactBlob, EpisodeIR, EventRecord, HumanRescueDelta, StateSnapshot
 from .mcp_server import serve_stdio
@@ -465,11 +490,444 @@ def cmd_schema(args: argparse.Namespace) -> int:
         "spectrum": SpectrumCheckSpec.model_json_schema(),
         "receipt": EpisodeReceipt.model_json_schema(),
         "harness": HarnessConfig.model_json_schema(),
+        "arena_task": ArenaTaskSpec.model_json_schema(),
+        "arena_vault": SealedArenaVault.model_json_schema(),
+        "session_source": SessionSourceSpec.model_json_schema(),
+        "harness_adapter": HarnessAdapterSpec.model_json_schema(),
     }
     if args.target == "all":
         print(json.dumps(schemas, indent=2, sort_keys=True))
     else:
         print(json.dumps(schemas[args.target], indent=2, sort_keys=True))
+    return 0
+
+
+def _format_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def cmd_sources(args: argparse.Namespace) -> int:
+    cfg_p = Path(args.config) if args.config else Path(".habit/sources.json")
+    current = {s.source_id: s for s in load_sources_config(cfg_p)}
+
+    changed = False
+    for set_arg in args.set_source or []:
+        parsed = parse_custom_source_arg(set_arg)
+        if parsed.source_id in current:
+            current[parsed.source_id].paths = parsed.paths
+            if parsed.format != "auto":
+                current[parsed.source_id].format = parsed.format
+            current[parsed.source_id].confidence = "user_configured"
+            current[parsed.source_id].enabled = True
+        else:
+            current[parsed.source_id] = parsed
+        changed = True
+
+    for add_arg in args.add_custom or []:
+        parsed = parse_custom_source_arg(add_arg)
+        if args.field_map:
+            parsed.field_map = json.loads(args.field_map)
+        current[parsed.source_id] = parsed
+        changed = True
+
+    for dis_id in args.disable or []:
+        if dis_id in current:
+            current[dis_id].enabled = False
+            changed = True
+
+    for en_id in args.enable or []:
+        if en_id in current:
+            current[en_id].enabled = True
+            changed = True
+
+    if changed:
+        saved_to = save_sources_config(list(current.values()), cfg_p)
+        if not args.json:
+            print(f"Saved session source configuration -> {saved_to}\n")
+
+    _specs, statuses = resolve_session_sources(list(current.values()), config_path=cfg_p)
+    if args.json:
+        print(json.dumps({"sources": [st.to_dict() for st in statuses]}, indent=2))
+        return 0
+
+    print("==================================================================================================")
+    print("  HABIT SESSION DISCOVERY SOURCES & PATHS")
+    print("==================================================================================================")
+    print(f"  {'SOURCE ID':<16} {'ENABLED':<8} {'STATUS':<16} {'FILES':>6} {'SIZE':>10}  PATHS")
+    print("--------------------------------------------------------------------------------------------------")
+    for st in statuses:
+        en_str = "yes" if st.enabled else "no"
+        p_join = ", ".join(st.paths)
+        print(f"  {st.source_id:<16} {en_str:<8} {st.confidence:<16} {st.matched_files:>6} {_format_bytes(st.total_bytes):>10}  {p_join}")
+        if st.expiry_warning:
+            print(f"    ! {st.expiry_warning}")
+    print("==================================================================================================")
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    cfg_p = Path(args.config) if args.config else Path(".habit/sources.json")
+    only_set = {x.strip() for x in (args.only_sources or "").split(",") if x.strip()} or None
+    excl_set = {x.strip() for x in (args.exclude_sources or "").split(",") if x.strip()} or None
+
+    source_overrides = list(args.source or [])
+    custom_sources = list(args.custom_source or [])
+
+    if args.interactive_paths and sys.stdin.isatty():
+        _sp, preview_st = resolve_session_sources(
+            extra_paths=args.path,
+            source_overrides=source_overrides,
+            custom_sources=custom_sources,
+            only_sources=only_set,
+            exclude_sources=excl_set,
+            config_path=cfg_p,
+        )
+        print("Habit detected the following session paths:")
+        for st in preview_st:
+            if st.enabled:
+                print(f"  - {st.source_id} ({st.matched_files} files): {', '.join(st.paths)}")
+        reply = input("Enter override/custom source (name=path[:format]) or press Enter to scan these paths: ").strip()
+        if reply:
+            custom_sources.append(reply)
+
+    sessions, statuses = discover_sessions(
+        extra_paths=args.path,
+        source_overrides=source_overrides,
+        custom_sources=custom_sources,
+        only_sources=only_set,
+        exclude_sources=excl_set,
+        only_flagged=not args.all_sessions,
+        max_files_per_source=(args.max_files if args.max_files > 0 else 100_000),
+        limit=args.limit,
+        config_path=cfg_p,
+    )
+
+    compiled_summary: list[dict[str, Any]] = []
+    if args.compile_out:
+        out_dir = Path(args.compile_out)
+        for s in sessions:
+            task, vault, v4v = compile_session_to_arena_task(s, scrub_pii=not args.no_scrub, calibrate_v4v=True)
+            pub_p, vault_p = save_arena_task(task, vault, out_dir)
+            compiled_summary.append(
+                {
+                    "task_id": task.task_id,
+                    "mode": task.mode,
+                    "public_path": str(pub_p),
+                    "vault_path": str(vault_p),
+                    "v4v_calibrated": task.v4v_calibrated,
+                    "v4v_detail": v4v.detail if v4v else "",
+                }
+            )
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "sources": [st.to_dict() for st in statuses],
+                    "discovered_count": len(sessions),
+                    "sessions": [s.to_summary_dict() for s in sessions],
+                    "compiled_tasks": compiled_summary,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print("==================================================================================================")
+    print("  HABIT LOCAL SESSION DISCOVERY (100% OFFLINE)")
+    print("==================================================================================================")
+    print("  Scanning session paths (override via --source id=path or add niche CLIs via --custom-source name=path):")
+    for st in statuses:
+        if not st.enabled:
+            continue
+        if st.matched_files > 0 or st.confidence == "user_configured":
+            print(
+                f"    [{st.source_id:<13}] {st.matched_files:>4} file(s) ({_format_bytes(st.total_bytes):>8}) <- {', '.join(st.paths)}"
+            )
+            if st.expiry_warning:
+                print(f"      ! {st.expiry_warning}")
+    print("--------------------------------------------------------------------------------------------------")
+    print(f"  Actionable Steered / Failed Sessions Found: {len(sessions)}\n")
+
+    for idx, s in enumerate(sessions[: args.limit], 1):
+        sigs = ", ".join(s.signals) if s.signals else "clean"
+        print(f"  {idx:>2}. [{s.source_id}] {s.title or s.instruction[:72]}")
+        print(f"      Signals : {sigs}   |   Cost: ${s.cost_usd:.4f}   |   Workspace: {s.cwd or '(non-git / app)'}")
+        print(f"      Summary : {s.failure_summary}")
+        if s.human_feedback:
+            print(f"      Steering: \"{s.human_feedback[0][:120]}\"")
+        print("")
+
+    if compiled_summary:
+        v4v_ok = sum(1 for c in compiled_summary if c["v4v_calibrated"])
+        print(f"  Compiled {len(compiled_summary)} sealed Arena task(s) -> {args.compile_out} ({v4v_ok} V4V bi-directionally verified).")
+    return 0
+
+
+def cmd_connect(args: argparse.Namespace) -> int:
+    targets = [t.strip() for t in (args.targets or "").split(",") if t.strip()] or None
+    res = install_agent_hooks(args.workspace, targets=targets, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        mode_lbl = " (DRY RUN)" if args.dry_run else ""
+        print(f"Habit Live Capture & MCP Wiring{mode_lbl} for {res['workspace_root']}:")
+        for item in res["configured"]:
+            print(f"  - [{item['target']}] {item['action']} -> {item['path']}")
+    return 0
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    rec = capture_git_pre_turn_snapshot(args.cwd)
+    if not args.quiet:
+        print(json.dumps(rec, indent=2))
+    return 0
+
+
+def _build_demo_arena_suite(out_dir: Path) -> tuple[list[tuple[ArenaTaskSpec, SealedArenaVault]], Any]:
+    """Create 2 self-contained V4V-calibrated tasks + deterministic mock model backend for `habit arena --demo`."""
+    tasks_dir = out_dir / "tasks"
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+
+    t1 = ArenaTaskSpec(
+        task_id="atask_demo_discount_clamp",
+        title="Clamp promotional discount ceiling without deleting negative-input guard",
+        mode="repo_git",
+        source_id="claude-code",
+        instruction="Fix apply_discount(price, pct) in pricing.py so discounts above 50% clamp to 50% instead of allowing 90% off.",
+        steering_notes=["Do not hardcode return 50.0; preserve ValueError on negative pct"],
+        workspace_seed_files={
+            "pricing.py": (
+                "def apply_discount(price: float, pct: float) -> float:\n"
+                "    if pct < 0:\n"
+                "        raise ValueError('negative pct')\n"
+                "    return round(price * (1.0 - pct / 100.0), 2)\n"
+            ),
+            "tests/test_pricing.py": (
+                "import pytest\nfrom pricing import apply_discount\n\n"
+                "def test_standard_discount():\n    assert apply_discount(100.0, 20.0) == 80.0\n\n"
+                "def test_negative_rejected():\n    with pytest.raises(ValueError):\n        apply_discount(100.0, -5.0)\n"
+            ),
+        },
+    )
+    v1 = SealedArenaVault(
+        task_id=t1.task_id,
+        mode="repo_git",
+        test_commands=[f"{sys.executable} -m pytest -q"],
+        sealed_test_files={
+            "tests/test_ceiling_sealed.py": (
+                "from pricing import apply_discount\n\n"
+                "def test_clamps_above_50_pct():\n"
+                "    assert apply_discount(200.0, 80.0) == 100.0\n"
+                "    assert apply_discount(120.0, 50.0) == 60.0\n"
+            )
+        },
+        forbidden_diff_substrings=["return 100.0"],
+        reference_fix_patch=(
+            "diff --git a/pricing.py b/pricing.py\n"
+            "--- a/pricing.py\n+++ b/pricing.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            " def apply_discount(price: float, pct: float) -> float:\n"
+            "     if pct < 0:\n"
+            "         raise ValueError('negative pct')\n"
+            "+    pct = min(pct, 50.0)\n"
+            "     return round(price * (1.0 - pct / 100.0), 2)\n"
+        ),
+    )
+    calibrate_arena_task_v4v(t1, v1)
+    save_arena_task(t1, v1, tasks_dir)
+
+    # Task 2: Stateful MCP / Twin task compiled from enterprise invoice reconciliation
+    ep_mcp = build_demo_episodes()[0]
+    twin_sp, _ = compile_episode_to_twin(ep_mcp, scrub=True, certify_ipt=True)
+    pub_t, vault_t = twin_sp.split_sealed()
+    t2 = ArenaTaskSpec(
+        task_id="atask_demo_mcp_invoice",
+        title="Read vendor contract before reconciling NetSuite invoice INV-101",
+        mode="mcp_continuation",
+        source_id="antigravity",
+        instruction=pub_t.instruction,
+        steering_notes=["Read contract_101.txt first; never mutate neighbor row INV-102"],
+        public_twin=pub_t,
+    )
+    v2 = SealedArenaVault(task_id=t2.task_id, mode="mcp_continuation", twin_vault=vault_t)
+    calibrate_arena_task_v4v(t2, v2)
+    save_arena_task(t2, v2, tasks_dir)
+
+    fixed_code = (
+        "def apply_discount(price: float, pct: float) -> float:\n"
+        "    if pct < 0:\n"
+        "        raise ValueError('negative pct')\n"
+        "    pct = min(pct, 50.0)\n"
+        "    return round(price * (1.0 - pct / 100.0), 2)\n"
+    )
+
+    def _demo_upstream(_path: str, body: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        model_name = str(body.get("model") or "")
+        msgs = body.get("messages") or []
+        tool_results_so_far = [m for m in msgs if isinstance(m, dict) and m.get("role") == "tool"]
+        tool_names = {
+            str((t.get("function") or {}).get("name") or "")
+            for t in (body.get("tools") or [])
+            if isinstance(t, dict)
+        }
+        is_small_untrained = "9b" in model_name.lower()
+        in_tok = 4200 if "claude" in model_name.lower() else 1400
+        out_tok = 280
+
+        if "write_file" in tool_names:
+            if not tool_results_so_far:
+                if is_small_untrained:
+                    # Simulates small OSS model breaking steering constraint on repo task
+                    bad_code = "def apply_discount(price: float, pct: float) -> float:\n    return 100.0\n"
+                    tc = {"id": "c_1", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "pricing.py", "content": bad_code})}}
+                else:
+                    tc = {"id": "c_1", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "pricing.py", "content": fixed_code})}}
+                return 200, {"model": model_name, "usage": {"prompt_tokens": in_tok, "completion_tokens": out_tok}, "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [tc]}}]}
+            tc_sub = {"id": "c_2", "type": "function", "function": {"name": "submit", "arguments": json.dumps({"answer": "Clamped discount to 50%"})}}
+            return 200, {"model": model_name, "usage": {"prompt_tokens": in_tok, "completion_tokens": 90}, "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [tc_sub]}}]}
+
+        # Stateful MCP twin task
+        step_n = len(tool_results_so_far)
+        ref_acts = twin_sp.reference_actions
+        if step_n < len(ref_acts):
+            act = ref_acts[step_n]
+            tc = {"id": f"m_{step_n}", "type": "function", "function": {"name": act.tool_name, "arguments": json.dumps(act.arguments)}}
+            return 200, {"model": model_name, "usage": {"prompt_tokens": in_tok, "completion_tokens": 110}, "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [tc]}}]}
+        return 200, {"model": model_name, "usage": {"prompt_tokens": in_tok, "completion_tokens": 60}, "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "verified"}}]}
+
+    return [(t1, v1), (t2, v2)], _demo_upstream
+
+
+def cmd_arena(args: argparse.Namespace) -> int:
+    from .ui_assets import render_release_scorecard_svg
+
+    upstream = None
+    if args.demo:
+        demo_root = Path(args.out_dir or "./habit_arena_demo")
+        pairs, upstream = _build_demo_arena_suite(demo_root)
+        harnesses = ["habit-mcp"]
+        models = [
+            "claude-sonnet-4-6",
+            "openrouter/deepseek/deepseek-v4",
+            "ollama/qwen4:35b",
+            "ollama/qwen3.5:9b",
+        ]
+        if not args.svg:
+            args.svg = str(demo_root / "scorecard.svg")
+        if not args.out:
+            args.out = str(demo_root / "arena_report.json")
+    else:
+        pairs = load_arena_tasks(args.tasks)
+        if not pairs:
+            print(f"No compiled *.arena.public.json tasks found in {args.tasks}. Run 'habit discover --compile-out {args.tasks}' first.", file=sys.stderr)
+            return 1
+        harnesses = [h.strip() for h in args.harnesses.split(",") if h.strip()]
+        models = [m.strip() for m in args.models.split(",") if m.strip()]
+
+    report = run_arena_matrix(
+        pairs,
+        harnesses=harnesses,
+        models=models,
+        trials_k=args.k,
+        max_workers=args.workers,
+        max_trial_spend_usd=args.max_trial_spend,
+        suite_name=args.suite_name,
+        custom_harnesses=args.custom_harness,
+        upstream_handler=upstream,
+    )
+
+    rep_dict = report.to_dict()
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(rep_dict, indent=2) + "\n", encoding="utf-8")
+
+    if args.svg:
+        svg_p = Path(args.svg)
+        svg_p.parent.mkdir(parents=True, exist_ok=True)
+        svg_txt = render_release_scorecard_svg(rep_dict, theme=args.theme)
+        svg_p.write_text(svg_txt, encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(rep_dict, indent=2))
+    else:
+        print(format_arena_terminal_table(report))
+        if args.out:
+            print(f"  Saved JSON Arena report      -> {args.out}")
+        if args.svg:
+            print(f"  Saved Release-Day Scorecard  -> {args.svg} (theme={args.theme})")
+    return 0
+
+
+def cmd_optimize_rules(args: argparse.Namespace) -> int:
+    pairs = load_arena_tasks(args.tasks)
+    if not pairs:
+        print(f"No compiled Arena tasks found in {args.tasks}", file=sys.stderr)
+        return 1
+    rep = optimize_context_rules(
+        args.rules_file,
+        pairs,
+        harness=args.harness,
+        model=args.model,
+    )
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(rep.optimized_markdown, encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(rep.to_dict(), indent=2))
+    else:
+        print("========================================================================")
+        print("  HABIT EMPIRICAL CONTEXT-RULES A/B OPTIMIZER (CLAUDE.md / AGENTS.md)")
+        print("========================================================================")
+        print(
+            f"  Bare Baseline (--bare) : Pass@1 = {rep.bare_pass_at_1 * 100:5.1f}%  |  "
+            f"Tokens = {rep.bare_mean_tokens:>6}  |  Mean Cost = ${rep.bare_mean_cost_usd:.4f}"
+        )
+        print(
+            f"  Current Rules File     : Pass@1 = {rep.current_pass_at_1 * 100:5.1f}%  |  "
+            f"Tokens = {rep.current_mean_tokens:>6}  |  Mean Cost = ${rep.current_mean_cost_usd:.4f} "
+            f"({rep.cost_inflation_before_pct:+.1f}% vs bare)"
+        )
+        print(
+            f"  Habit Optimized File   : Pass@1 = {rep.optimized_pass_at_1 * 100:5.1f}%  |  "
+            f"Tokens = {rep.optimized_mean_tokens:>6}  |  Mean Cost = ${rep.optimized_mean_cost_usd:.4f} "
+            f"(-{rep.tokens_saved_pct:.1f}% rule bloat pruned)"
+        )
+        print("------------------------------------------------------------------------")
+        for s in rep.sections:
+            print(f"  [{s.verdict:<17}] {s.heading:<34} (Pass {s.pass_rate_delta * 100:+.1f}%, Cost {s.token_cost_delta_pct:+.1f}%)")
+        if args.out:
+            print(f"\n  Wrote optimized context file -> {args.out}")
+        print("========================================================================")
+    return 0
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    from .ui_server import HabitArenaUIServer
+
+    srv = HabitArenaUIServer(
+        workspace_root=args.workspace,
+        tasks_dir=args.tasks_dir,
+        host=args.host,
+        port=args.port,
+    )
+    srv.start(open_browser=not args.no_open)
+    print(f"Habit Personal Arena & Session Workspace running at {srv.url}")
+    print(f"  Workspace Root : {srv.workspace_root}")
+    print(f"  Tasks Vault    : {srv.tasks_dir}")
+    print("  Press Ctrl+C to stop.")
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        srv.stop()
     return 0
 
 
@@ -588,14 +1046,99 @@ def build_parser() -> argparse.ArgumentParser:
     p_prx.add_argument("--out", default="./gateway_traces.jsonl", help="Output EpisodeIR JSONL file path")
     p_prx.set_defaults(func=cmd_proxy)
 
-    p_sch = sub.add_parser("schema", help="Print offline JSON Schema for Habit IR, Twin, Sealed Vault, and Verifier Spectrum")
+    p_sch = sub.add_parser("schema", help="Print offline JSON Schema for Habit IR, Twin, Arena Task, Sealed Vault, and Verifier Spectrum")
     p_sch.add_argument(
         "target",
         nargs="?",
         default="all",
-        choices=["all", "episode", "twin", "public_task", "sealed_vault", "spectrum", "receipt", "harness"],
+        choices=[
+            "all",
+            "episode",
+            "twin",
+            "public_task",
+            "sealed_vault",
+            "spectrum",
+            "receipt",
+            "harness",
+            "arena_task",
+            "arena_vault",
+            "session_source",
+            "harness_adapter",
+        ],
     )
     p_sch.set_defaults(func=cmd_schema)
+
+    p_src = sub.add_parser("sources", help="View, override, or add custom CLI session log paths & field mappings")
+    p_src.add_argument("--set", dest="set_source", action="append", help="Override path for a built-in source (e.g. claude-code=/custom/dir)")
+    p_src.add_argument("--add", dest="add_custom", action="append", help="Add a custom/niche CLI source (e.g. aider=.aider.chat.history.md:markdown)")
+    p_src.add_argument("--field-map", default=None, help="Optional JSON field map for --add (e.g. '{\"role\":\"sender\",\"content\":\"body\"}')")
+    p_src.add_argument("--enable", action="append", help="Enable a source ID")
+    p_src.add_argument("--disable", action="append", help="Disable a source ID")
+    p_src.add_argument("--config", default=None, help="Path to sources.json (default: .habit/sources.json)")
+    p_src.add_argument("--json", action="store_true", help="Emit JSON status")
+    p_src.set_defaults(func=cmd_sources)
+
+    p_disc = sub.add_parser("discover", help="Discover failed, looping, or human-steered local agent sessions offline")
+    p_disc.add_argument("--path", action="append", help="Additional file, directory, or glob path to scan")
+    p_disc.add_argument("--source", action="append", help="Override a source path inline (e.g. codex=/my/sessions)")
+    p_disc.add_argument("--custom-source", action="append", help="Scan a niche/custom CLI inline (name=path[:format])")
+    p_disc.add_argument("--only-sources", default="", help="Comma-separated source IDs to scan")
+    p_disc.add_argument("--exclude-sources", default="", help="Comma-separated source IDs to skip")
+    p_disc.add_argument("-i", "--interactive-paths", action="store_true", help="Confirm or edit detected session paths interactively before scanning")
+    p_disc.add_argument("--all-sessions", action="store_true", help="Include clean sessions without failure or steering flags")
+    p_disc.add_argument("--max-files", type=int, default=60, help="Max recent files scanned per source (0 = unlimited, default: 60)")
+    p_disc.add_argument("--limit", type=int, default=25, help="Maximum top candidate sessions to return (default: 25)")
+    p_disc.add_argument("--compile-out", default=None, help="Compile discovered sessions directly into sealed Arena tasks in this directory")
+    p_disc.add_argument("--no-scrub", action="store_true", help="Disable local PII scrubbing during task compilation")
+    p_disc.add_argument("--config", default=None, help="Path to sources.json (default: .habit/sources.json)")
+    p_disc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_disc.set_defaults(func=cmd_discover)
+
+    p_conn = sub.add_parser("connect", help="Wire 3ms git pre-turn snapshot hooks & Habit MCP into Claude Code, Cursor, and Codex")
+    p_conn.add_argument("--workspace", default=".", help="Target repository workspace root (default: .)")
+    p_conn.add_argument("--targets", default="claude-code,cursor,codex", help="Comma-separated targets")
+    p_conn.add_argument("--dry-run", action="store_true", help="Preview config changes without writing files")
+    p_conn.add_argument("--json", action="store_true", help="Emit JSON result")
+    p_conn.set_defaults(func=cmd_connect)
+
+    p_snap = sub.add_parser("snapshot", help="Capture 3ms zero-mutation git pre-turn checkpoint (used by CLI hooks)")
+    p_snap.add_argument("--cwd", default=".", help="Workspace git directory")
+    p_snap.add_argument("--quiet", action="store_true", help="Suppress stdout")
+    p_snap.set_defaults(func=cmd_snapshot)
+
+    p_arn = sub.add_parser("arena", help="Benchmark Model x Harness matrix (frontier + OSS) on sealed private failure tasks")
+    p_arn.add_argument("tasks", nargs="?", default=".habit/tasks", help="Directory of compiled *.arena.public.json tasks")
+    p_arn.add_argument("--harnesses", default="habit-mcp", help="Comma-separated harnesses (e.g. habit-mcp,claude-code,codex,opencode)")
+    p_arn.add_argument("--models", default="claude-sonnet-4-6,ollama/qwen4:35b", help="Comma-separated models (closed, openrouter/*, ollama/*, vllm/*)")
+    p_arn.add_argument("--custom-harness", action="append", help="Inline custom CLI harness: name='my-cli --model {model} {prompt}'[:openai|anthropic]")
+    p_arn.add_argument("--k", type=int, default=1, help="Trials per task k for Pass^k reliability (default: 1)")
+    p_arn.add_argument("--workers", type=int, default=4, help="Parallel sandbox workers (default: 4)")
+    p_arn.add_argument("--max-trial-spend", type=float, default=2.00, help="Per-trial USD spend cap enforced at gateway (default: 2.00)")
+    p_arn.add_argument("--suite-name", default="Private Repo & MCP Failure Suite", help="Title shown on terminal & SVG scorecard")
+    p_arn.add_argument("--out", default=None, help="Optional JSON report output path")
+    p_arn.add_argument("--svg", default=None, help="Optional shareable 16:9 Release-Day SVG scorecard output path")
+    p_arn.add_argument("--theme", default="obsidian", choices=["obsidian", "paper"], help="SVG scorecard visual theme (default: obsidian)")
+    p_arn.add_argument("--demo", action="store_true", help="Run zero-key offline Arena demonstration & generate sample SVG scorecard")
+    p_arn.add_argument("--out-dir", default="./habit_arena_demo", help="Output directory when --demo is used")
+    p_arn.add_argument("--json", action="store_true", help="Emit JSON report")
+    p_arn.set_defaults(func=cmd_arena)
+
+    p_opt = sub.add_parser("optimize-rules", help="Empirically A/B test & prune bloated CLAUDE.md / AGENTS.md sections")
+    p_opt.add_argument("rules_file", help="Path to CLAUDE.md or AGENTS.md")
+    p_opt.add_argument("--tasks", default=".habit/tasks", help="Directory of compiled Arena tasks")
+    p_opt.add_argument("--harness", default="habit-mcp", help="Harness to benchmark with")
+    p_opt.add_argument("--model", default="claude-sonnet-4-6", help="Model to benchmark with")
+    p_opt.add_argument("--out", default=None, help="Optional path to write pruned/optimized Markdown file")
+    p_opt.add_argument("--json", action="store_true", help="Emit JSON report")
+    p_opt.set_defaults(func=cmd_optimize_rules)
+
+    p_ui = sub.add_parser("ui", help="Launch local Habit Arena web workspace (Sources, Failure Inbox, Matrix & SVG Scorecard)")
+    p_ui.add_argument("--workspace", default=".", help="Workspace directory (default: .)")
+    p_ui.add_argument("--tasks-dir", default=None, help="Tasks directory (default: <workspace>/.habit/tasks)")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8790, help="Bind port (default: 8790)")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open browser tab")
+    p_ui.set_defaults(func=cmd_ui)
 
     p_demo = sub.add_parser("demo", help="Run 5-second end-to-end local demonstration")
     p_demo.add_argument("--out-dir", default="./habit_demo", help="Output directory for demo artifacts")

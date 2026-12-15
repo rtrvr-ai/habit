@@ -349,8 +349,11 @@ class ForkableTwinEnv:
         vfs_dir = ws_dir / "vfs"
         vfs_dir.mkdir()
 
-        for rel_path, content in sorted(self.spec.initial_state.files.items()):
-            dest = resolve_confined_path(rel_path.lstrip("/"), vfs_dir)
+        norm_files = {rel_path.strip("/"): content for rel_path, content in self.spec.initial_state.files.items() if rel_path.strip("/")}
+        for rel_path, content in sorted(norm_files.items()):
+            if any(other != rel_path and other.startswith(rel_path + "/") for other in norm_files):
+                continue
+            dest = resolve_confined_path(rel_path, vfs_dir)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(
                 content if isinstance(content, str) else json.dumps(content, indent=2, sort_keys=True),

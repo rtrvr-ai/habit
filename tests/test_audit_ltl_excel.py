@@ -102,4 +102,4 @@ def test_zero_judge_corpus_auditor_and_html_report(tmp_path: Path) -> None:
     html_text = html_path.read_text(encoding="utf-8")
     assert "HABIT BY RETRIEVER AI" in html_text
     assert "fake_pass_provenance_or_collateral" in html_text
-    assert "—" not in html_text
+    assert "\u2014" not in html_text
