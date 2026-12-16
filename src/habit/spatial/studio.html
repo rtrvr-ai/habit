@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.ico">
+<title>Habit Spatial</title>
+<style>/* studio.css */</style>
+</head>
+<body>
+<script id="spatial-bootstrap" type="application/json">__SPATIAL_BOOTSTRAP_JSON__</script>
+<main>
+  <header>
+    <div class="identity">
+      <a class="brand" href="/" title="Back to Habit Arena">
+        <!-- rtrvr mark -->
+        <strong>Habit</strong> Spatial
+      </a>
+      <span class="byline">by rtrvr.ai</span>
+    </div>
+    <nav aria-label="Workflow">
+      <button data-step="1" aria-current="step"><span>1</span>Describe</button><i></i>
+      <button data-step="2" disabled><span>2</span>Compare</button><i></i>
+      <button data-step="3" disabled><span>3</span>Export</button>
+    </nav>
+    <span id="astraBadge" role="status">Powered by <strong>GPT-6.3 Astra</strong></span>
+    <div class="utilities">
+      <a id="arena" href="/" aria-label="Habit Arena">Arena <i data-icon="external"></i></a>
+      <button id="guide" aria-label="Guide"><i data-icon="help"></i><span>Guide</span></button>
+      <button id="settings" title="Settings" aria-label="Settings"><i data-icon="gear"></i></button>
+    </div>
+  </header>
+  <div class="workspace">
+    <section id="stage" aria-label="Interactive 3D model">
+      <div class="sceneHead">
+        <div class="selectWrap">
+          <button class="modelName" id="chooseModel" data-menu="modelMenu"><span id="modelName"></span><i data-icon="down"></i></button>
+          <div id="modelMenu" class="popover" hidden></div>
+          <div id="modelInfo"></div>
+          <div id="mapMode" hidden>
+            <div class="switch" role="group" aria-label="Surface view"><button id="paint">Paint</button><button id="analysisView">CFD + airflow</button></div>
+            <span id="legend">Low <i></i> High</span>
+          </div>
+        </div>
+        <div class="viewActions">
+          <button id="adjust" aria-label="Adjust parameters" class="soft"><i data-icon="sliders"></i>Adjust</button>
+          <button id="expand" title="Expand model" aria-label="Expand model"><i data-icon="expand"></i></button>
+        </div>
+      </div>
+      <canvas id="cadCanvas" tabindex="0" aria-label="Rotate with the arrow keys. Use plus and minus to zoom. Press Home to reset. Click to place a pin."></canvas>
+      <div id="markers"></div>
+      <div id="hoverZone" hidden></div>
+      <div class="viewFooter">
+        <div class="tools">
+          <button data-menu="angles" id="anglePicker"><i data-icon="cube"></i><span id="angle">3/4 view</span><i data-icon="down"></i></button>
+          <i class="divider"></i>
+          <button id="out" aria-label="Zoom out" title="Zoom out"><i data-icon="minus"></i></button>
+          <button id="in" aria-label="Zoom in" title="Zoom in"><i data-icon="plus"></i></button>
+          <button id="reset" title="Reset view" aria-label="Reset view"><i data-icon="reset"></i></button>
+          <i class="divider"></i>
+          <button id="layersButton" data-menu="layers"><i data-icon="layers"></i>Layers</button>
+          <div id="angles" class="popover" hidden>
+            <button data-camera="iso">3/4 view</button><button data-camera="side">Side</button>
+            <button data-camera="front">Front</button><button data-camera="rear">Rear</button>
+            <button data-camera="top">Top</button>
+          </div>
+          <div id="layers" class="popover" hidden>
+            <label><input type="checkbox" id="showPins" checked>Pin labels</label>
+            <label><input type="checkbox" id="streamlines">Airflow</label>
+            <label><input type="checkbox" id="heatmap">CFD / FEA map</label>
+            <label><input type="checkbox" id="wireframe">Wireframe</label>
+            <label class="split" for="explode">Separate zones <output id="amount">0%</output></label>
+            <input id="explode" type="range" value="0" min="0" max="100" aria-label="Separate zones">
+          </div>
+        </div>
+        <div id="teams" hidden></div>
+        <div class="gestures">
+          <span><i data-icon="orbit"></i>Drag to rotate</span>
+          <span><i data-icon="mouse"></i>Scroll to zoom</span>
+          <span id="pinHint"><i data-icon="pointer"></i>Click to pin</span>
+        </div>
+      </div>
+    </section>
+    <aside>
+      <section id="describe" class="step">
+        <div class="content">
+          <h1 tabindex="-1">What should change?</h1>
+          <p class="lead">Use the example or pin a spot on the model. Type or say what to change and what to keep fixed.</p>
+          <div class="split fieldHead">
+            <label for="brief">Design instructions</label>
+            <button id="example" class="quiet">Start fresh</button>
+          </div>
+          <div class="composer">
+            <textarea id="brief" spellcheck="true" rows="5" placeholder="Describe the change and any limits."></textarea>
+            <div class="mediaActions">
+              <button id="mic"><i data-icon="wave"></i><span>Watch &amp; Listen</span></button>
+              <canvas id="wave" width="128" height="44" hidden></canvas>
+              <button id="upload" title="Attach a WebM or MP4 CAD recording up to 2.5 MB" aria-label="Attach a CAD recording"><i data-icon="clip"></i><span>Add clip</span></button>
+              <input type="file" accept="video/webm,video/mp4" id="clip" hidden>
+              <button id="camera" title="Take a photo of a part" aria-label="Take a photo of a part"><i data-icon="camera"></i></button>
+            </div>
+          </div>
+          <div class="split compiler">
+            <button id="engine">GPT-6.3 Astra · Auto <i data-icon="down"></i></button>
+            <label title="Stream your microphone to OpenAI for live transcription"><input type="checkbox" id="rtc">Live WebRTC</label>
+          </div>
+          <div id="attachments"></div>
+          <div id="captureNote" role="status" hidden></div>
+          <div id="halt" class="notice" hidden>Recording paused. Review the instructions before continuing. <button id="resume">Resume</button></div>
+          <div class="split fieldHead">
+            <span id="pinTitle">Pinned areas</span>
+            <div class="row"><button class="quiet" id="addPin" data-menu="zones"><i data-icon="plus"></i>Add a pin</button><button id="clear" class="quiet">Clear all</button></div>
+          </div>
+          <div class="zoneMenu"><div id="zones" class="popover" hidden></div></div>
+          <div id="pins"></div>
+        </div>
+        <footer>
+          <p id="runNote">Test three designs and generate a Codex skill.</p>
+          <button id="run" class="primary">Run comparison <i data-icon="right"></i></button>
+        </footer>
+      </section>
+      <section id="compare" class="step" hidden>
+        <div class="compareIntro">
+          <h1 tabindex="-1">Compare designs</h1>
+          <p class="lead" id="compareHint"></p>
+        </div>
+        <div class="content">
+          <button id="compiled"></button>
+          <div id="options"></div>
+          <div id="finding" aria-live="polite"></div>
+          <div id="checks"></div>
+        </div>
+        <footer>
+          <div id="shortcuts" aria-label="Inspect comparison">
+            <button id="sadl">SADL + ACI</button>
+            <button id="probes">IPT-3D</button>
+            <button id="skill">SKILL.md</button>
+            <button id="report" title="Technical details" aria-label="Technical details">Details <i data-icon="chev"></i></button>
+          </div>
+          <div class="row">
+          <button class="back" data-back="1" aria-label="Edit instructions"><i data-icon="left"></i></button>
+          <button class="primary" id="toExport">Export design <i data-icon="right"></i></button></div>
+        </footer>
+      </section>
+      <section id="export" class="step" hidden>
+        <div class="content">
+          <h1 tabindex="-1">Export design</h1>
+          <p class="lead" id="exportInfo"></p>
+          <div id="files"></div>
+          <button id="proof" class="link">Scorecard and receipt <i data-icon="chev"></i></button>
+        </div>
+        <footer class="row">
+          <button class="back" data-back="2" aria-label="Back to comparison"><i data-icon="left"></i></button>
+          <button class="primary" id="editAgain">Edit instructions <i data-icon="edit"></i></button>
+        </footer>
+      </section>
+      <section id="tuning" class="step" hidden>
+        <div class="content"><h1 tabindex="-1">Adjust parameters</h1>
+          <p class="lead">Preview changes to the model. This won’t change your comparison or exports.</p>
+          <div id="sliders"></div>
+        </div>
+        <footer><div id="preview" role="status"></div>
+          <div class="row"><button class="back" id="discard">Close</button>
+          <button id="evaluate" class="primary">Apply preview</button></div>
+        </footer>
+      </section>
+    </aside>
+  </div>
+</main>
+<dialog id="dialog">
+  <div class="split"><h2 id="dialogTitle"></h2><button id="close" aria-label="Close"><i data-icon="x"></i></button></div>
+  <div id="dialogBody"></div>
+</dialog>
+<div id="status" role="status" hidden></div>
+<script>
+(() => {
+"use strict";
+/* viewport.js */
+/* studio.js */
+/* capture.js */
+})();
+</script>
+</body>
+</html>

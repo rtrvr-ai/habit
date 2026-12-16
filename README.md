@@ -5,11 +5,26 @@
 Habit turns local coding/MCP sessions, production AI agent traces, and human-in-the-loop steering into de-identified, forkable sandboxes (`OpenEnv` / `Harbor` / Hugging Face `TRL` / zero-history `git archive`). Benchmark closed frontier models against local or cloud open-source models (`ollama/*`, `openrouter/*`, `vllm/*`) across harnesses, prune bloated `CLAUDE.md` and `AGENTS.md` context files empirically, grade runs across 5 verifier types behind sealed anti-cheat vaults, and train small open models to match 44x-larger frontier baselines at a fraction of the run cost (\$0.13 vs. \$2.92 across 12 browser tasks; 4x lower cost per completed task across 24 tasks).
 
 - **Product Overview:** https://rtrvr.ai/habit
+- **Habit Spatial (3D CAD & Physics RL Studio):** https://rtrvr.ai/habit/spatial
 - **PyPI Package:** `pip install rtrvr-habit` / `uvx rtrvr-habit` (exposes `habit` CLI & `import habit`)
 - **Technical Guide (Train AI Agents on Logs):** https://rtrvr.ai/train-ai-agents
 - **Launch Post:** https://rtrvr.ai/blog/why-we-built-habit
 - **Coding-Agent Skill (`SKILL.md`):** https://rtrvr.ai/habit/skill.md
 - **Peer-Reviewed Research Foundation:** [DeepWork (`arXiv:2612.08483`)](https://rtrvr.ai/deepwork)
+
+## Habit Spatial: 3D CAD & Coupled-Physics RL Environments (`v0.4.0`)
+
+RL environments for 3D CAD, built from spoken design reviews. Orbit a 3D assembly, drop surface pins, and speak physical constraints while **GPT-6.3 Astra** watches and listens (`video_read`, `input_image` + `input_audio`, and live WebRTC transcription with vocal barge-in), run a 4-agent coupled zone swarm guarded by **SADL** (`arXiv:2611.21596`, `0.02% -> 90.0%` 1-epoch encoder variance) + **Gibbs-Candès adaptive conformal inference**, and export watertight CAD solids alongside sealed **Harbor v1.4** RL tasks:
+
+```bash
+# Launch the interactive 3D Spatial & GPT-6.3 Astra studio locally (works offline or with OPENAI_API_KEY / Codex CLI)
+uvx rtrvr-habit spatial
+
+# Or run a headless coupled multi-zone campaign & export a sealed Harbor v1.4 RL package + ISO STEP solid
+habit spatial --assembly cx5_aero_vehicle --export-harbor ./spatial_harbor_out
+```
+
+Includes three watertight 2-manifold coupled benchmarks (`cx5_aero_vehicle` whole-car aerodynamics `-14.3%` drag vs. `+21.5%` single-zone local proxy trap; `axial_crash_can` `+39.4%` absorbed energy under `<= 82 kN` peak force with M8 flange lock; `cantilever_actuator_bracket` `-15.0%` mass at safety factor `2.56 >= 2.4` under `1.16x` load perturbation), `6/6` `IPT-3D` anti-cheat probes, `SHA-384` receipts, and `.STEP` / `.GLB` / `.STL` / 4-view `.SVG` blueprint / Codex `SKILL.md` / Harbor v1.4 `.zip` exports.
 
 ## Personal Session Discovery & Model x Harness Arena (`v0.3.0`)
 

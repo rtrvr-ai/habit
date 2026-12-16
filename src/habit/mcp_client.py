@@ -109,7 +109,7 @@ class MCPStdioClient:
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "habit-mcp-client", "version": "0.3.0"},
+                    "clientInfo": {"name": "habit-mcp-client", "version": "0.4.0"},
                 },
             )
             self.notify("notifications/initialized", {})

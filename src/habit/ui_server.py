@@ -36,11 +36,27 @@ from .importers import (
 )
 from .proxy import UpstreamCallback
 from .security import MAX_MCP_FRAME_BYTES, resolve_confined_path
-from .ui_assets import render_arena_ui_html, render_release_scorecard_svg
+from .spatial_cad import (
+    build_spatial_assembly,
+    export_binary_stl,
+    export_engineering_drawing_svg,
+    export_glb_binary,
+    export_iso_step,
+    list_spatial_assemblies,
+)
+from .spatial_ui_assets import SPATIAL_EXAMPLES, render_spatial_studio_html
+from .spatial_verifier import (
+    PublicSpatialTask,
+    SealedSpatialVault,
+    export_spatial_harbor_zip_bytes,
+    run_coupled_multi_agent_campaign,
+)
+from .ui_assets import RTRVR_MARK, render_arena_ui_html, render_release_scorecard_svg
 
 DEFAULT_MODEL_PRESETS = [
     "claude-sonnet-4-6",
     "claude-opus-4-6",
+    "gpt-6.3-astra",
     "gpt-5.4",
     "gemini-2.5-pro",
     "openrouter/deepseek/deepseek-v4",
@@ -119,8 +135,47 @@ class HabitArenaUIServer:
         self._lock = threading.Lock()
         self._discovered_by_id: dict[str, DiscoveredSession] = {}
         self._latest_report: dict[str, Any] = self._load_saved_report()
+        self._spatial_campaigns: dict[str, dict[str, Any]] = {}
+        self._spatial_critiques: dict[str, dict[str, Any]] = {}
+        self._latest_spatial_assembly: str = "cx5_aero_vehicle"
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    def _get_or_create_spatial_campaign(self, assembly_id: str = "cx5_aero_vehicle") -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._lock:
+            if assembly_id in self._spatial_campaigns:
+                return self._spatial_campaigns[assembly_id], self._spatial_critiques.get(assembly_id, {})
+        from .astra_multimodal import (
+            DeicticViewportPin,
+            MultimodalWatchListenInput,
+            compile_watch_listen_critique,
+        )
+
+        example = SPATIAL_EXAMPLES[assembly_id]
+        default_pins = [
+            DeicticViewportPin(pin_id=f"pin_{i + 1}", timestamp_ms=900 + 1500 * i, zone_id=z, point_mm=point)
+            for i, (z, point) in enumerate(example["pins"])
+        ]
+        crit = compile_watch_listen_critique(
+            MultimodalWatchListenInput(
+                assembly_id=assembly_id,
+                transcript=example["prompt"],
+                pins=default_pins,
+            ),
+            api_key="",
+            prefer_codex_cli=False,
+        )
+        camp = run_coupled_multi_agent_campaign(assembly_id, critique=crit)
+        crit_dict = crit.model_dump(mode="json")
+        crit_dict["example"] = True
+        with self._lock:
+            # A concurrent submission takes precedence over the starter comparison.
+            if assembly_id in self._spatial_campaigns:
+                return self._spatial_campaigns[assembly_id], self._spatial_critiques[assembly_id]
+            self._spatial_campaigns[assembly_id] = camp
+            self._spatial_critiques[assembly_id] = crit_dict
+            self._latest_spatial_assembly = assembly_id
+        return camp, crit_dict
 
     def _load_saved_report(self) -> dict[str, Any]:
         if self.latest_report_path.is_file():
@@ -231,12 +286,8 @@ class HabitArenaUIServer:
             return 200, "text/html; charset=utf-8", html_doc.encode("utf-8")
 
         if method == "GET" and path == "/favicon.ico":
-            fav_svg = (
-                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
-                '<rect width="32" height="32" rx="7" fill="#171715"/>'
-                '<path d="M9 8v16M23 8v16M9 16h14" stroke="#f5f3ec" stroke-width="3.2" stroke-linecap="round"/>'
-                '<circle cx="23" cy="9" r="3" fill="#00ad68"/>'
-                "</svg>"
+            fav_svg = RTRVR_MARK.replace(
+                'fill="none"', 'fill="none" style="background:#F2EFE8;border-radius:22%"', 1
             )
             return 200, "image/svg+xml; charset=utf-8", fav_svg.encode("utf-8")
 
@@ -260,6 +311,65 @@ class HabitArenaUIServer:
             with self._lock:
                 rep = _enrich_report_for_ui(self._latest_report) if self._latest_report else {}
             return _json_resp(200, {"report": rep})
+
+        if method == "GET" and path in {"/spatial", "/spatial/", "/api/spatial/session"}:
+            req_aid = (query.get("assembly_id") or [self._latest_spatial_assembly])[0]
+            try:
+                camp, crit = self._get_or_create_spatial_campaign(req_aid)
+            except KeyError:
+                camp, crit = self._get_or_create_spatial_campaign("cx5_aero_vehicle")
+            if path == "/api/spatial/session":
+                return _json_resp(200, {"campaign": camp, "critique": crit})
+            boot = json.dumps(
+                {
+                    "assemblies": list_spatial_assemblies(),
+                    "initial_campaign": camp,
+                    "initial_critique": crit,
+                }
+            )
+            html_doc = render_spatial_studio_html(boot)
+            return 200, "text/html; charset=utf-8", html_doc.encode("utf-8")
+
+        if method == "GET" and path == "/api/spatial/assemblies":
+            return _json_resp(200, {"assemblies": list_spatial_assemblies()})
+
+        if method == "GET" and path.startswith("/api/spatial/export/"):
+            artifact_name = path.removeprefix("/api/spatial/export/")
+            req_aid = (query.get("assembly_id") or [self._latest_spatial_assembly])[0]
+            try:
+                camp, _crit = self._get_or_create_spatial_campaign(req_aid)
+            except KeyError:
+                return _json_resp(404, {"error": f"Unknown assembly_id: {req_aid}"})
+            # Another tab may have replaced the cached run for this assembly.
+            expected = (query.get("receipt") or [""])[0]
+            receipt = camp["regimes"]["habit_coupled_swarm"]["verdict"]["receipt"]
+            if expected and expected != receipt["receipt_id"]:
+                return _json_resp(409, {"error": "This comparison has been replaced. Run it again before downloading."})
+            opt_params = camp["sealed_vault"]["oracle_reference_parameters"]
+            asm_obj = build_spatial_assembly(req_aid, opt_params)
+            if artifact_name == "part.step":
+                return 200, "application/step; charset=utf-8", export_iso_step(asm_obj).encode("utf-8")
+            if artifact_name == "part.glb":
+                return 200, "model/gltf-binary", export_glb_binary(asm_obj)
+            if artifact_name == "part.stl":
+                return 200, "model/stl", export_binary_stl(asm_obj)
+            if artifact_name == "blueprint.svg":
+                return 200, "image/svg+xml; charset=utf-8", export_engineering_drawing_svg(asm_obj).encode("utf-8")
+            if artifact_name == "SKILL.md":
+                md = camp["public_task"].get("codex_skill_md") or ""
+                return 200, "text/markdown; charset=utf-8", md.encode("utf-8")
+            if artifact_name == "scorecard.svg":
+                theme = (query.get("theme") or ["obsidian"])[0]
+                if theme not in {"obsidian", "paper"}:
+                    theme = "obsidian"
+                svg = render_release_scorecard_svg(camp["arena_report"], theme=theme)
+                return 200, "image/svg+xml; charset=utf-8", svg.encode("utf-8")
+            if artifact_name == "harbor.zip":
+                pub_obj = PublicSpatialTask.model_validate(camp["public_task"])
+                vault_obj = SealedSpatialVault.model_validate(camp["sealed_vault"])
+                zip_bytes = export_spatial_harbor_zip_bytes(pub_obj, vault_obj, arena_report=camp["arena_report"])
+                return 200, "application/zip", zip_bytes
+            return _json_resp(404, {"error": f"Unknown spatial artifact: {artifact_name}"})
 
         if method == "GET" and path == "/api/scorecard.svg":
             theme = (query.get("theme") or ["obsidian"])[0]
@@ -468,6 +578,89 @@ class HabitArenaUIServer:
             except Exception as exc:
                 return _json_resp(400, {"error": str(exc)})
 
+        if method == "POST" and path == "/api/spatial/campaign":
+            try:
+                from .astra_multimodal import (
+                    MultimodalWatchListenInput,
+                    compile_watch_listen_critique,
+                )
+
+                aid = str(payload.get("assembly_id") or "cx5_aero_vehicle")
+                specs = next((item for item in list_spatial_assemblies() if item["assembly_id"] == aid), None)
+                if not specs:
+                    return _json_resp(400, {"error": "Select a supported assembly."})
+                wl_input = MultimodalWatchListenInput.model_validate(
+                    {
+                        "assembly_id": aid,
+                        "available_zones": [zone["zone_id"] for zone in specs["zones"]],
+                        "parameter_names": [param["name"] for param in specs["params"]],
+                        "transcript": str(payload.get("transcript") or ""),
+                        "pins": payload.get("pins") or [],
+                        "viewport_frames_b64": payload.get("viewport_frames_b64") or [],
+                        "webcam_frame_b64": payload.get("webcam_frame_b64"),
+                        "audio_b64": payload.get("audio_b64"),
+                        "audio_format": str(payload.get("audio_format") or "webm"),
+                        "prosody": payload.get("prosody") or {},
+                        "video_b64": payload.get("video_b64"),
+                        "video_format": payload.get("video_format") or "webm",
+                        "fast": bool(payload.get("fast")),
+                    }
+                )
+                force_det = bool(payload.get("force_deterministic", False))
+                api_key = "" if force_det else (str(payload.get("api_key") or "").strip() or None)
+                prefer_codex = False if force_det else bool(payload.get("prefer_codex_cli", False))
+                crit = compile_watch_listen_critique(
+                    wl_input,
+                    api_key=api_key,
+                    prefer_codex_cli=prefer_codex,
+                )
+                crit_dict = crit.model_dump(mode="json")
+                if crit.barge_in_halted:
+                    return _json_resp(200, {"critique": crit_dict, "campaign": None})
+                if not wl_input.transcript.strip() and crit.provider_used == "deterministic_spatial_compiler":
+                    return _json_resp(400, {"error": "Astra was unavailable. Add text to run the local compiler."})
+                if wl_input.video_b64 and not wl_input.transcript.strip() and not crit.video_reads:
+                    return _json_resp(400, {"error": "No video read was confirmed. Add your instructions as text."})
+                crit_dict.update(
+                    transcript=wl_input.transcript,
+                    video_attached=bool(wl_input.video_b64),
+                    pins=[pin.model_dump(mode="json") for pin in wl_input.pins],
+                    prosody=wl_input.prosody.model_dump(mode="json"),
+                    locked=bool(payload.get("lock_protected_zones")),
+                )
+                camp = run_coupled_multi_agent_campaign(
+                    aid,
+                    critique=crit,
+                    lock_protected_zones=bool(payload.get("lock_protected_zones", False)),
+                )
+                with self._lock:
+                    self._spatial_campaigns[aid] = camp
+                    self._spatial_critiques[aid] = crit_dict
+                    self._latest_spatial_assembly = aid
+                return _json_resp(200, {"critique": crit_dict, "campaign": camp})
+            except (ValueError, TypeError, KeyError, OverflowError):
+                return _json_resp(400, {"error": "Check the instructions, pins and recording format, then try again."})
+
+        if method == "POST" and path == "/api/spatial/evaluate":
+            try:
+                aid = str(payload.get("assembly_id") or "cx5_aero_vehicle")
+                params = payload.get("parameters") if isinstance(payload.get("parameters"), dict) else None
+                asm = build_spatial_assembly(aid, params)
+                return _json_resp(200, {"assembly": asm.model_dump(mode="json")})
+            except Exception as exc:
+                return _json_resp(400, {"error": str(exc)})
+
+        if method == "POST" and path == "/api/spatial/realtime/offer":
+            try:
+                from .astra_multimodal import create_astra_webrtc_realtime_answer
+
+                sdp = str(payload.get("sdp") or "")
+                key = str(payload.get("api_key") or "").strip() or None
+                ans = create_astra_webrtc_realtime_answer(sdp, api_key=key)
+                return _json_resp(200, ans)
+            except Exception as exc:
+                return _json_resp(400, {"error": str(exc)})
+
         return _json_resp(404, {"error": f"Unknown endpoint: {method} {path}"})
 
     def start(self, *, open_browser: bool = False) -> "HabitArenaUIServer":
@@ -496,8 +689,18 @@ class HabitArenaUIServer:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
-                if ctype.startswith("image/svg+xml"):
+                if ctype.startswith("image/svg+xml") and "blueprint" not in self.path:
                     self.send_header("Content-Disposition", 'inline; filename="habit-arena-scorecard.svg"')
+                elif self.path.startswith("/api/spatial/export/harbor.zip"):
+                    self.send_header("Content-Disposition", 'attachment; filename="habit-spatial-harbor-v1.4.zip"')
+                elif self.path.startswith("/api/spatial/export/part.step"):
+                    self.send_header("Content-Disposition", 'attachment; filename="habit-spatial-optimized.step"')
+                elif self.path.startswith("/api/spatial/export/part.glb"):
+                    self.send_header("Content-Disposition", 'attachment; filename="habit-spatial-optimized.glb"')
+                elif self.path.startswith("/api/spatial/export/part.stl"):
+                    self.send_header("Content-Disposition", 'attachment; filename="habit-spatial-optimized.stl"')
+                elif self.path.startswith("/api/spatial/export/SKILL.md"):
+                    self.send_header("Content-Disposition", 'attachment; filename="SKILL.md"')
                 self.end_headers()
                 self.wfile.write(raw_out)
 
