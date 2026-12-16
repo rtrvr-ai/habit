@@ -3,6 +3,7 @@
 import html
 import json
 import math
+from pathlib import Path
 from typing import Any
 
 __all__ = ["render_arena_ui_html", "render_release_scorecard_svg"]
@@ -105,8 +106,8 @@ _SKY = """
 <rect width="1600" height="900" filter="url(#grain)" opacity=".075"/>
 """
 
-# The same cut-paper H is used in the browser masthead and exported card.
-_MARK = '<path d="M5 0h9l-2 12h9l2-12h9l-5 32h-9l2-12h-9L9 32H0Z"/>'
+# Official compact mark from the rtrvr.ai brand kit (rtrvr-elephant.svg).
+RTRVR_MARK = Path(__file__).with_name("rtrvr.svg").read_text(encoding="utf-8").strip()
 
 
 def render_release_scorecard_svg(report: dict[str, Any], *, theme: str = 'obsidian') -> str:
@@ -131,6 +132,7 @@ def render_release_scorecard_svg(report: dict[str, Any], *, theme: str = 'obsidi
     if not sealed and calibrated and count and calibrated < count:
         seal = f"{int(calibrated)}/{int(count)} V4V sealed"
     winner = next((i for i, cell in enumerate(cells) if cell.get("recommended_winner")), None)
+    mark = RTRVR_MARK if paper else RTRVR_MARK.replace("#171717", ink)
     parts = [
         '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" '
         'role="img" aria-labelledby="title description" font-family="Helvetica Neue, Arial, sans-serif">',
@@ -139,7 +141,7 @@ def render_release_scorecard_svg(report: dict[str, Any], *, theme: str = 'obsidi
         'Cost / Verified Pass in USD. Wrapper Overhead in percent. Median Time in seconds. OSS Tool Health.</desc>',
         f'<rect width="1600" height="900" fill="{bg}"/>',
         "" if paper else _SKY,
-        f'<g transform="translate(72 53)" fill="{accent}">{_MARK}</g>',
+        f'<g transform="translate(72 53) scale(.25)">{mark}</g>',
     ]
     add = parts.append
 
@@ -278,6 +280,7 @@ _PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light">
+<link rel="icon" type="image/svg+xml" href="/favicon.ico">
 <title>Habit · Model x Harness Arena</title>
 <style>
 :root {
@@ -337,9 +340,10 @@ label>:is(input:not([type=checkbox]),textarea,select) { margin-top:6px }
 .stack { display:grid; gap:18px; grid-template-columns:minmax(0,1fr) }
 .row>*,.spread>*,.columns>*,.two>*,.toolbar>*,.source>*,.stats>* { min-width:0 }
 .brand { gap:11px; letter-spacing:-1.5px; font-weight:720; font-size:31px; line-height:1 }
-.brand svg { color:var(--red); width:30px }
+.brand svg { width:34px; height:34px; margin-right:-5px }
 .by { font-size:14px; font-weight:460; letter-spacing:-.2px; color:var(--muted); padding:4px 0 3px 5px }
-.mast { height:84px }
+.mast { min-height:84px }
+.mast a.button { padding:7px 13px; font-size:13px }
 .mast .icon-button { border:var(--line); border-radius:50%; padding:7px }
 .status { display:flex; align-items:center; gap:9px; font-size:13px; font-family:var(--mono) }
 .status::before,.dot { content:""; background:var(--amber); width:8px; height:8px; border-radius:50%; display:inline-block }
@@ -502,9 +506,9 @@ footer { border-top:var(--line); margin-top:45px; padding:20px 0 32px; color:var
 }
 @media (max-width:760px) {
   .shell { width:calc(100% - 32px) }
-  .mast { height:70px }
+  .mast { min-height:70px; padding:13px 0 }
   .brand { font-size:27px; gap:7px }
-  .by { display:none }
+  .by { font-size:12px; padding-left:1px }
   nav { display:grid; grid-template-columns:1fr 1fr; gap:4px 12px; padding-bottom:10px }
   nav button,nav button:hover { justify-content:flex-start; text-align:left; padding:9px 0; font-size:13px }
   nav .icon { width:16px }
@@ -550,6 +554,17 @@ footer { border-top:var(--line); margin-top:45px; padding:20px 0 32px; color:var
   .matrix tr td:nth-child(2),#rule-results td:first-child { font-weight:650 }
   footer { margin-top:26px }
 }
+@media (max-width:620px) {
+  .mast .brand { display:grid; grid-template-columns:auto 1fr; gap:1px 7px; font-size:23px }
+  .mast .brand svg { grid-row:1/3 }
+  .mast .by { grid-column:2; padding:0; font-size:11px }
+}
+@media (max-width:495px) {
+  .mast { gap:8px }
+  .mast .row { gap:7px }
+  .mast .status.online { font-size:0; gap:0 }
+  .mast a.button { padding-inline:7px }
+}
 @media (max-width:410px) {
   nav .icon { display:none }
   .source .identity small { overflow-wrap:anywhere }
@@ -573,8 +588,8 @@ footer { border-top:var(--line); margin-top:45px; padding:20px 0 32px; color:var
 <header>
   <div class="shell">
     <div class="mast spread">
-      <div class="brand"><svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">""" + _MARK + r"""</svg>Habit<span class="by">by Retriever AI</span></div>
-      <div class="row"><span class="status" id="connection" role="status">Connecting</span>
+      <div class="brand">""" + RTRVR_MARK + r"""Habit<span class="by">by rtrvr.ai</span></div>
+      <div class="row"><a class="button" href="/spatial">Habit Spatial &rarr;</a><span class="status" id="connection" role="status">Connecting</span>
         <button id="refresh" class="icon-button" aria-label="Refresh workspace" title="Refresh workspace"><svg class="icon"><use href="#refresh-icon"/></svg></button>
       </div>
     </div>
@@ -720,7 +735,7 @@ footer { border-top:var(--line); margin-top:45px; padding:20px 0 32px; color:var
     </form>
     <div id="rule-results" class="stack results" hidden></div>
   </section>
-  <footer class="spread"><span>Habit v0.3 · Retriever AI</span><span class="num">rtrvr.ai/habit</span></footer>
+  <footer class="spread"><span>Habit v0.4 · Retriever AI</span><span class="num">rtrvr.ai/habit</span></footer>
 </main>
 <dialog id="custom-source" aria-labelledby="source-title">
   <div class="panel-head spread"><h2 id="source-title">Add Custom CLI / Path</h2><button class="icon-button" data-close aria-label="Close"><svg class="icon"><use href="#close"/></svg></button></div>
@@ -1379,6 +1394,7 @@ window.__HABIT_BOOTSTRAP__ = JSON.parse(document.getElementById("bootstrap").tex
     syncing = false;
     sourceStats();
     $("connection").textContent = errors.length ? "Limited data" : "Local workspace";
+    $("connection").title = $("connection").textContent;
     $("connection").classList.toggle("online", !errors.length);
     if (errors.length) note($("connection-error"),"Could not refresh " + errors.join(", ") + ". Check the Habit server and retry.",true);
   }

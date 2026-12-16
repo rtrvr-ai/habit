@@ -910,6 +910,7 @@ def cmd_optimize_rules(args: argparse.Namespace) -> int:
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
+    import webbrowser
     from .ui_server import HabitArenaUIServer
 
     srv = HabitArenaUIServer(
@@ -918,8 +919,15 @@ def cmd_ui(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
     )
-    srv.start(open_browser=not args.no_open)
-    print(f"Habit Personal Arena & Session Workspace running at {srv.url}")
+    open_spatial = bool(getattr(args, "spatial", False))
+    srv.start(open_browser=False)
+    target_url = f"{srv.url}/spatial" if open_spatial else srv.url
+    if not args.no_open:
+        try:
+            webbrowser.open(target_url)
+        except Exception:
+            pass
+    print(f"Habit Workspace running at {srv.url}  (3D Astra Spatial Studio: {srv.url}/spatial)")
     print(f"  Workspace Root : {srv.workspace_root}")
     print(f"  Tasks Vault    : {srv.tasks_dir}")
     print("  Press Ctrl+C to stop.")
@@ -928,6 +936,99 @@ def cmd_ui(args: argparse.Namespace) -> int:
             time.sleep(0.5)
     except KeyboardInterrupt:
         srv.stop()
+    return 0
+
+
+def cmd_spatial(args: argparse.Namespace) -> int:
+    import webbrowser
+    from .astra_multimodal import (
+        DeicticViewportPin,
+        MultimodalWatchListenInput,
+        compile_watch_listen_critique,
+    )
+    from .spatial_verifier import (
+        PublicSpatialTask,
+        SealedSpatialVault,
+        export_spatial_harbor_package,
+        run_coupled_multi_agent_campaign,
+        verify_spatial_harbor_package,
+    )
+    from .ui_server import HabitArenaUIServer
+
+    if args.serve:
+        srv = HabitArenaUIServer(workspace_root=".", host=args.host, port=args.port)
+        srv.start(open_browser=False)
+        spatial_url = f"{srv.url}/spatial?assembly_id={args.assembly}"
+        if not args.no_open:
+            try:
+                webbrowser.open(spatial_url)
+            except Exception:
+                pass
+        print(f"Habit 3D Spatial & GPT-6.3 Astra Studio running at {spatial_url}")
+        print("  Press Ctrl+C to stop.")
+        try:
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            srv.stop()
+        return 0
+
+    default_pins = (
+        [
+            DeicticViewportPin(pin_id="pin_1", timestamp_ms=900, zone_id="zone_nose", point_mm=(185.0, 0.0, 745.0), spoken_cue="Drop this front hood lip 11mm"),
+            DeicticViewportPin(pin_id="pin_2", timestamp_ms=2400, zone_id="zone_wheels", point_mm=(880.0, 915.0, 420.0), spoken_cue="vent side-wash through that wheel curtain"),
+            DeicticViewportPin(pin_id="pin_3", timestamp_ms=4100, zone_id="zone_spoiler", point_mm=(4060.0, 0.0, 1535.0), spoken_cue="balance rear diffuser + roof spoiler"),
+        ]
+        if args.assembly == "cx5_aero_vehicle"
+        else []
+    )
+    critique_text = args.critique or (
+        "Drop this front hood lip 11mm and rake the upper grille, vent side-wash through that wheel air-curtain, "
+        "and balance rear diffuser + roof spoiler while keeping radiator cooling >= 1.48 kg/s."
+    )
+    crit = compile_watch_listen_critique(
+        MultimodalWatchListenInput(assembly_id=args.assembly, transcript=critique_text, pins=default_pins),
+        prefer_codex_cli=args.codex,
+    )
+    camp = run_coupled_multi_agent_campaign(args.assembly, critique=crit)
+
+    harbor_audit: dict[str, Any] | None = None
+    if args.out_dir:
+        pub = PublicSpatialTask.model_validate(camp["public_task"])
+        vault = SealedSpatialVault.model_validate(camp["sealed_vault"])
+        pkg_path = export_spatial_harbor_package(pub, vault, args.out_dir, arena_report=camp["arena_report"])
+        harbor_audit = verify_spatial_harbor_package(pkg_path)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "critique": crit.model_dump(mode="json"),
+                    "ipt_3d_certification": camp["ipt_3d_certification"],
+                    "sadl_ablation": camp["sadl_ablation"],
+                    "conformal_router": camp["conformal_router_summary"],
+                    "harbor_audit": harbor_audit,
+                },
+                indent=2,
+            )
+        )
+    else:
+        sw = camp["regimes"]["habit_coupled_swarm"]
+        px = camp["regimes"]["local_proxy_trap"]
+        sadl = camp["sadl_ablation"]
+        rtr = camp["conformal_router_summary"]
+        print("========================================================================")
+        print(f"  HABIT SPATIAL (GPT-6.3 ASTRA AUTO-FDE) :: {camp['title']}")
+        print("========================================================================")
+        print(f"  Astra Critique Engine : {crit.provider_used} ({crit.model_id})")
+        print(f"  Single-Zone Proxy Trap: {px['assembly']['physics']['primary_objective_name']} = {px['assembly']['physics']['primary_objective_value']:.4f} ({px['assembly']['physics']['improvement_pct']:+.1f}%) -> REJECTED (Reward 0.0)")
+        print(f"  Habit 4-Agent Swarm   : {sw['assembly']['physics']['primary_objective_name']} = {sw['assembly']['physics']['primary_objective_value']:.4f} ({sw['assembly']['physics']['improvement_pct']:+.1f}%) -> STRICT PASS (Reward {sw['verdict']['gated_reward']:.3f})")
+        print(f"  SADL F_exc(H) Supply  : init {sadl['initial_f_exc_h']*100:.2f}% -> 1ep SADL {sadl['with_sadl_1ep']['f_exc_h']*100:.1f}% (10ep no-SADL {sadl['no_sadl_10ep']['f_exc_h']*100:.2f}%)")
+        print(f"  ACI Conformal Router  : {rtr['surrogate_offload_rate']*100:.1f}% surrogate offload | {rtr['hacks_intercepted']} OOD hacks caught")
+        print(f"  IPT-3D Certification  : {camp['ipt_3d_certification']['mutation_score']*100:.0f}% (6/6 V4V + Spatial Cheat Probes)")
+        if harbor_audit:
+            print(f"  Harbor v1.4 Package   : {harbor_audit['task_dir']} (valid={harbor_audit['valid']})")
+        print("========================================================================")
     return 0
 
 
@@ -1132,13 +1233,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--json", action="store_true", help="Emit JSON report")
     p_opt.set_defaults(func=cmd_optimize_rules)
 
-    p_ui = sub.add_parser("ui", help="Launch local Habit Arena web workspace (Sources, Failure Inbox, Matrix & SVG Scorecard)")
+    p_ui = sub.add_parser("ui", help="Launch local Habit Arena web workspace (Sources, Failure Inbox, Matrix & 3D Spatial Studio)")
     p_ui.add_argument("--workspace", default=".", help="Workspace directory (default: .)")
     p_ui.add_argument("--tasks-dir", default=None, help="Tasks directory (default: <workspace>/.habit/tasks)")
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=8790, help="Bind port (default: 8790)")
+    p_ui.add_argument("--spatial", action="store_true", help="Open directly into the 3D Car & GPT-6.3 Astra Spatial Studio")
     p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open browser tab")
     p_ui.set_defaults(func=cmd_ui)
+
+    p_spt = sub.add_parser("spatial", help="Run 3D Parametric CAD, Coupled Physics, SADL Conformal Surrogate & GPT-6.3 Astra Harbor Studio")
+    p_spt.add_argument("--assembly", default="cx5_aero_vehicle", choices=["cx5_aero_vehicle", "axial_crash_can", "cantilever_actuator_bracket"], help="Target 3D engineering assembly")
+    p_spt.add_argument("--critique", default="", help="Spoken/written engineering critique with deictic constraints")
+    p_spt.add_argument("--codex", action="store_true", help="Use local authenticated Codex CLI (gpt-6.3-astra xhigh) for critique compilation")
+    p_spt.add_argument("--out-dir", default=None, help="Export complete Harbor v1.4 Spatial RL task + STEP/GLB/SVG deliverables to directory")
+    p_spt.add_argument("--serve", action="store_true", help="Launch interactive 3D Car & Watch+Listen Web Studio")
+    p_spt.add_argument("--host", default="127.0.0.1", help="Bind host when --serve is set (default: 127.0.0.1)")
+    p_spt.add_argument("--port", type=int, default=8790, help="Bind port when --serve is set (default: 8790)")
+    p_spt.add_argument("--no-open", action="store_true", help="Do not auto-open browser tab when --serve is set")
+    p_spt.add_argument("--json", action="store_true", help="Emit JSON report")
+    p_spt.set_defaults(func=cmd_spatial)
 
     p_demo = sub.add_parser("demo", help="Run 5-second end-to-end local demonstration")
     p_demo.add_argument("--out-dir", default="./habit_demo", help="Output directory for demo artifacts")

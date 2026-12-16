@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rtrvr-habit"
-version = "0.3.0"
+version = "0.4.0"
 description = "Turn failed AI agent sessions & human steering into sealed benchmarks, Model x Harness Arenas (frontier + OSS), and 20x cheaper habits."
 readme = "README.md"
 requires-python = ">=3.11"
