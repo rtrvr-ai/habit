@@ -12,9 +12,9 @@ Habit turns local coding/MCP sessions, production AI agent traces, and human-in-
 - **Coding-Agent Skill (`SKILL.md`):** https://rtrvr.ai/habit/skill.md
 - **Peer-Reviewed Research Foundation:** [DeepWork (`arXiv:2612.08483`)](https://rtrvr.ai/deepwork)
 
-## Habit Spatial: 3D CAD & Coupled-Physics RL Environments (`v0.4.0`)
+## Habit Spatial: RL Environments That Train AI on 3D CAD & Real Physics (`v0.4.0`)
 
-RL environments for 3D CAD, built from spoken design reviews. Orbit a 3D assembly, drop surface pins, and speak physical constraints while **GPT-6.3 Astra** watches and listens (`video_read`, `input_image` + `input_audio`, and live WebRTC transcription with vocal barge-in), run a 4-agent coupled zone swarm guarded by **SADL** (`arXiv:2611.21596`, `0.02% -> 90.0%` 1-epoch encoder variance) + **Gibbs-Candès adaptive conformal inference**, and export watertight CAD solids alongside sealed **Harbor v1.4** RL tasks:
+Code has SWE-bench to train AI, and **Habit Spatial** brings verified RL environments to **3D CAD and physical engineering**. Point at a 3D car or mechanical part and talk through changes while **GPT-6.3 Astra** watches and listens (`video_read`, `input_image` + `input_audio`, and live WebRTC transcription with vocal barge-in). Inside the verifier, 4 zone agents optimize the assembly together while a non-collapsing neural surrogate (**SADL**, `arXiv:2611.21596`, `0.02% -> 90.0%` 1-epoch encoder variance) and **Gibbs-Candès adaptive conformal router** (`92.6%` fast offload on whole-car aero) route uncertain designs to the exact physics solver and export ready-to-train **Harbor v1.4** RL environments, **Codex `SKILL.md`**, and watertight **ISO `.STEP`** CAD:
 
 ```bash
 # Launch the interactive 3D Spatial & GPT-6.3 Astra studio locally (works offline or with OPENAI_API_KEY / Codex CLI)
@@ -24,7 +24,7 @@ uvx rtrvr-habit spatial
 habit spatial --assembly cx5_aero_vehicle --export-harbor ./spatial_harbor_out
 ```
 
-Includes three watertight 2-manifold coupled benchmarks (`cx5_aero_vehicle` whole-car aerodynamics `-14.3%` drag vs. `+21.5%` single-zone local proxy trap; `axial_crash_can` `+39.4%` absorbed energy under `<= 82 kN` peak force with M8 flange lock; `cantilever_actuator_bracket` `-15.0%` mass at safety factor `2.56 >= 2.4` under `1.16x` load perturbation), `6/6` `IPT-3D` anti-cheat probes, `SHA-384` receipts, and `.STEP` / `.GLB` / `.STL` / 4-view `.SVG` blueprint / Codex `SKILL.md` / Harbor v1.4 `.zip` exports.
+Includes three watertight 2-manifold 3D benchmarks (`cx5_aero_vehicle` whole-car aerodynamics `-14.3%` drag vs. `+21.5%` single-zone trap and `+138.4%` unguarded predictor hack, `axial_crash_can` `+39.4%` absorbed energy under `<= 82 kN` peak force with M8 flange lock, and `cantilever_actuator_bracket` `-15.0%` mass at safety factor `2.56 >= 2.4` under `1.16x` load overload), `6/6` `IPT-3D` anti-cheat probes, `SHA-384` receipts, and `.STEP` / `.GLB` / `.STL` / 4-view `.SVG` blueprint / Codex `SKILL.md` / Harbor v1.4 `.zip` exports. Across 4 paired REINFORCE training seeds on the exported vehicle RL task, valid passing 3D designs rise from **`4.5%` (`18/400`) to `98%` (`392/400`)** with zero access to reference parameters.
 
 ## Personal Session Discovery & Model x Harness Arena (`v0.3.0`)
 
